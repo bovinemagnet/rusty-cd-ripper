@@ -288,3 +288,68 @@ fn desktop_cover_art_validates_png_and_rejects_corrupt_file_without_affecting_me
     ctrl.remove_cover_art();
     assert!(ctrl.metadata.as_ref().unwrap().cover_art.is_none());
 }
+
+#[test]
+fn desktop_first_run_roots_scale_screen_cycle_and_cache_clear_keep_audio_and_history() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("rcr.sqlite");
+    let cache_path = dir.path().join("cache.sqlite");
+    let archive_path = dir.path().join("Archive");
+
+    // Seed metadata cache & run one rip into persistent journal
+    let cache = rcr_providers::ProviderCache::open(&cache_path).unwrap();
+    cache
+        .put_hit(
+            "musicbrainz",
+            "discid:test",
+            r#"{"releases":[]}"#,
+            chrono::Utc::now(),
+        )
+        .unwrap();
+    drop(cache);
+
+    let mut ctrl = DesktopController::new(Journal::open(&db_path).unwrap(), archive_path.clone())
+        .with_journal_path(Some(db_path.clone()))
+        .with_cache_path(Some(cache_path.clone()));
+    let mut sim = SimulatedDrive::from_fixture("sim:golden", FixtureConfig::default());
+    ctrl.load_drive(&mut sim).unwrap();
+    let out = ctrl.run_extraction(&mut sim, false).unwrap();
+    let manifest_file = out.manifest_path.clone().unwrap();
+    assert!(manifest_file.exists());
+    assert_eq!(ctrl.history.len(), 1);
+
+    // Clear metadata cache: cache empties, audio & history stay intact (PRD §7 Privacy)
+    ctrl.clear_metadata_cache_keep_audio().unwrap();
+    assert!(manifest_file.exists());
+    assert_eq!(ctrl.history.len(), 1);
+    let cache2 = rcr_providers::ProviderCache::open(&cache_path).unwrap();
+    assert_eq!(
+        cache2
+            .get("musicbrainz", "discid:test", chrono::Utc::now(), false)
+            .unwrap(),
+        rcr_providers::CacheLookup::Miss
+    );
+
+    // Edit ArchiveRoot & PortableRoot inline (PRD §3 First Run)
+    let custom_portable = dir.path().join("MyPortable");
+    ctrl.begin_inline_edit(rcr_desktop::InlineEditTarget::PortableRoot);
+    ctrl.push_edit_text(&custom_portable.display().to_string());
+    assert!(ctrl.commit_inline_edit());
+    assert_eq!(
+        ctrl.portable_root.as_deref(),
+        Some(custom_portable.as_path())
+    );
+
+    // Scale UI & keyboard-only screen cycling (PRD §7 Accessibility)
+    assert_eq!(ctrl.ui_scale_pct, 100);
+    ctrl.cycle_ui_scale();
+    assert_eq!(ctrl.ui_scale_pct, 125);
+    ctrl.cycle_ui_scale();
+    assert_eq!(ctrl.ui_scale_pct, 150);
+    ctrl.cycle_ui_scale();
+    assert_eq!(ctrl.ui_scale_pct, 100);
+
+    let s0 = ctrl.screen;
+    ctrl.cycle_screen();
+    assert_ne!(ctrl.screen, s0);
+}

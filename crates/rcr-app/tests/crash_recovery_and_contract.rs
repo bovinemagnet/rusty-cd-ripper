@@ -367,3 +367,106 @@ fn storage_full_drive_lock_symlink_rejection_journal_downgrade_and_privacy_redac
     service.journal().clear_history().unwrap();
     assert!(service.journal().list_jobs().unwrap().is_empty());
 }
+
+#[test]
+fn pre_emphasis_htoa_sibling_wav_portable_manifest_and_mp3_failure_isolation() {
+    let dir = tempdir().unwrap();
+    let archive_root = dir.path().join("Archive");
+    let wav_root = dir.path().join("WAV");
+    let portable_root = dir.path().join("Portable");
+
+    // 1. Pre-emphasis + HTOA disc: retains exact original PCM and emits explicit warnings (FR-07)
+    let mut custom_toc = rcr_core::golden_two_track_toc();
+    custom_toc.tracks[0].start_lba = rcr_core::Lba(50); // HTOA before Track 1
+    custom_toc.tracks[0].flags.pre_emphasis = rcr_core::TriState::True;
+
+    let cfg = FixtureConfig {
+        name: "preemph-htoa".into(),
+        custom_toc: Some(custom_toc),
+        ..FixtureConfig::default()
+    };
+    let mut sim = SimulatedDrive::from_fixture("sim:preemph-htoa", cfg);
+    let service = RipService::new(Journal::open_in_memory().unwrap());
+
+    let mut req = RipRequest::default_secure_flac(archive_root.clone());
+    req.targets = vec![
+        AudioCodec::Flac,
+        AudioCodec::Wav,
+        AudioCodec::Mp3(Mp3Preset::V0),
+    ];
+    req.wav_root = Some(wav_root.clone());
+    req.portable_root = Some(portable_root.clone());
+    req.simulate_mp3_failure = true;
+
+    let out = service
+        .run_rip(&mut sim, &req, &ExtractionControl::default(), None)
+        .unwrap();
+
+    // Lossless archive MUST remain complete & verified even though MP3 failed (FR-09, PRD §7)!
+    assert!(out.manifest.complete_lossless_archive);
+    assert_eq!(out.portable_errors.len(), 2);
+    assert!(
+        out.manifest
+            .warnings
+            .iter()
+            .any(|w| w.contains("pre-emphasis")),
+        "pre-emphasis warning missing: {:?}",
+        out.manifest.warnings
+    );
+    assert!(
+        out.manifest
+            .warnings
+            .iter()
+            .any(|w| w.contains("hidden track one audio")),
+        "HTOA warning missing: {:?}",
+        out.manifest.warnings
+    );
+    // Sibling WAV root has WAV files + its own self-contained manifest & CUE (PRD §6)
+    assert!(out.cue_path.as_ref().unwrap().exists());
+    let wav_album_dir = wav_root.join(out.archive_dir.strip_prefix(&archive_root).unwrap());
+    let wav_files: Vec<_> = std::fs::read_dir(&wav_album_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("wav"))
+        .collect();
+    assert_eq!(wav_files.len(), 2);
+    assert!(wav_album_dir.join("album.cue").exists());
+    assert!(wav_album_dir.join("album.rip.json").exists());
+    // Offline verify passes independently on BOTH Archive (FLAC) and sibling WAV manifests!
+    assert!(
+        service
+            .verify_manifest_offline(out.manifest_path.as_ref().unwrap(), false)
+            .unwrap()
+            .all_passed
+    );
+    assert!(
+        service
+            .verify_manifest_offline(&wav_album_dir.join("album.rip.json"), false)
+            .unwrap()
+            .all_passed
+    );
+
+    // 2. When LAME is available and MP3 succeeds, portable.rip.json links back to sourceJobId (PRD §6)
+    if rcr_audio::Mp3Encoder::is_lame_available() {
+        let dir2 = tempdir().unwrap();
+        let mut sim2 = SimulatedDrive::from_fixture("sim:golden", FixtureConfig::default());
+        let svc2 = RipService::new(Journal::open_in_memory().unwrap());
+        let mut req2 = RipRequest::default_secure_flac(dir2.path().join("Archive"));
+        req2.targets = vec![AudioCodec::Flac, AudioCodec::Mp3(Mp3Preset::V0)];
+        req2.portable_root = Some(dir2.path().join("Portable"));
+        let out2 = svc2
+            .run_rip(&mut sim2, &req2, &ExtractionControl::default(), None)
+            .unwrap();
+        assert!(out2.portable_errors.is_empty());
+        let pmanifest_path = out2
+            .portable_dir
+            .as_ref()
+            .unwrap()
+            .join("portable.rip.json");
+        assert!(pmanifest_path.exists());
+        let pjson: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&pmanifest_path).unwrap()).unwrap();
+        assert_eq!(pjson["sourceJobId"], out2.job_id);
+        assert_eq!(pjson["artifacts"].as_array().unwrap().len(), 2);
+    }
+}

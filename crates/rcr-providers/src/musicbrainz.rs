@@ -291,6 +291,20 @@ impl MusicBrainzClient {
         }
     }
 
+    /// Look up releases by UPC/EAN barcode (FR-10, ADR-06).
+    pub async fn lookup_by_barcode(
+        &self,
+        barcode: &str,
+        layout: &DiscLayout,
+    ) -> Result<LookupOutcome, MusicBrainzError> {
+        let cleaned: String = barcode
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect();
+        self.search_releases(&format!("barcode:{cleaned}"), layout)
+            .await
+    }
+
     /// Search releases by barcode or free-text artist/title (FR-10).
     pub async fn search_releases(
         &self,

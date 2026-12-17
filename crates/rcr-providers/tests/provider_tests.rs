@@ -473,6 +473,54 @@ async fn mock_http_musicbrainz_404_fuzzy_fallback_and_503_retry_never_caches_503
             .unwrap(),
         CacheLookup::Fresh(CachedEntryKind::Hit(_))
     ));
+
+    // Clear metadata cache separately from audio/history (PRD §7 Privacy)
+    cache2.clear_all().unwrap();
+    assert_eq!(
+        cache2
+            .get(
+                "musicbrainz",
+                &format!("discid:{disc_id}"),
+                Utc::now(),
+                false
+            )
+            .unwrap(),
+        CacheLookup::Miss
+    );
+
+    // Barcode & free-text search (FR-10)
+    let search_fetcher = ScriptedFetcher::new(vec![
+        HttpResponse {
+            status: 200,
+            retry_after_secs: None,
+            body: fuzzy_body.into(),
+        },
+        HttpResponse {
+            status: 200,
+            retry_after_secs: None,
+            body: fuzzy_body.into(),
+        },
+    ]);
+    let search_client = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        search_fetcher.clone(),
+        false,
+        StdDuration::from_millis(2),
+        StdDuration::from_millis(2),
+    );
+    let bc_res = search_client
+        .lookup_by_barcode("07599-25854-2", &layout)
+        .await
+        .unwrap();
+    assert_eq!(bc_res.candidates.len(), 1);
+    let text_res = search_client
+        .search_releases("Cosmic Thing", &layout)
+        .await
+        .unwrap();
+    assert_eq!(text_res.candidates.len(), 1);
+    let urls = search_fetcher.seen_urls.lock().unwrap();
+    assert!(urls[0].contains("barcode%3A07599258542") || urls[0].contains("barcode:07599258542"));
+    assert!(urls[1].contains("Cosmic"));
 }
 
 proptest::proptest! {

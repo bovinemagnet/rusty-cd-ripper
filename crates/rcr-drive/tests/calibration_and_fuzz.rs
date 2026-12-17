@@ -55,6 +55,45 @@ fn offset_calibration_distinguishes_measured_zero_signed_offsets_and_rejects_sil
     let res_sil =
         calibrate_offset_against_reference(&mut d_sil, Lba(10), &silent_ref, Lba(0), 100).unwrap();
     assert!(res_sil.is_none());
+
+    // 4. Repeating pattern is ALSO ambiguous -> MUST return None (never guess on repeating patterns, ADR-04 §3 & §5!)
+    let rep_ref: Vec<[i16; 2]> = (0..(20 * 588))
+        .map(|i| rcr_core::repeating_pattern_frame_at(i as i64))
+        .collect();
+    let mut d_rep = SimulatedDrive::from_fixture(
+        "cal-rep",
+        FixtureConfig {
+            generator: GeneratorKind::RepeatingPattern,
+            ..FixtureConfig::default()
+        },
+    );
+    let res_rep =
+        calibrate_offset_against_reference(&mut d_rep, Lba(10), &rep_ref, Lba(0), 100).unwrap();
+    assert!(res_rep.is_none());
+
+    // 5. Non-periodic fixture uniquely resolves signed offsets (ADR-04 §5)
+    let nonp_ref: Vec<[i16; 2]> = (0..(20 * 588))
+        .map(|i| rcr_core::nonperiodic_frame_at(i as i64))
+        .collect();
+    let mut d_nonp = SimulatedDrive::from_fixture(
+        "cal-nonp",
+        FixtureConfig {
+            generator: GeneratorKind::NonPeriodic,
+            offset_frames: -17,
+            ..FixtureConfig::default()
+        },
+    );
+    let res_nonp = calibrate_offset_against_reference(&mut d_nonp, Lba(10), &nonp_ref, Lba(0), 100)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        res_nonp,
+        OffsetCorrection::Known {
+            frames: -17,
+            source: OffsetSource::Calibrated,
+            ..
+        }
+    ));
 }
 
 proptest! {

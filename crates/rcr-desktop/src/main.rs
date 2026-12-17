@@ -13,12 +13,14 @@ fn main() {
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join("Archive");
         let journal_path = default_journal_path();
+        let cache_path = default_cache_path();
         let journal = journal_path
             .as_deref()
             .and_then(|p| Journal::open(p).ok())
             .unwrap_or_else(|| Journal::open_in_memory().expect("initialize fallback journal"));
-        let mut controller =
-            DesktopController::new(journal, archive_root).with_journal_path(journal_path);
+        let mut controller = DesktopController::new(journal, archive_root)
+            .with_journal_path(journal_path)
+            .with_cache_path(cache_path);
         // Load first detected physical optical drive if present, otherwise built-in simulator.
         if let Some(first_drive) = controller.available_drives.first().cloned() {
             controller.active_drive_id = first_drive;
@@ -56,5 +58,18 @@ fn default_journal_path() -> Option<std::path::PathBuf> {
     #[cfg(not(target_os = "macos"))]
     {
         Some(base.join(".local/share/rusty-cd-ripper/rcr.sqlite"))
+    }
+}
+
+fn default_cache_path() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
+    let base = std::path::PathBuf::from(home);
+    #[cfg(target_os = "macos")]
+    {
+        Some(base.join("Library/Application Support/RustyCdRipper/provider_cache.sqlite"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Some(base.join(".local/share/rusty-cd-ripper/provider_cache.sqlite"))
     }
 }

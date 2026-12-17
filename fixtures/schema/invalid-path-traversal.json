@@ -2,15 +2,45 @@
   "schemaVersion": "1.0",
   "jobId": "bad-path",
   "createdUtc": "2026-12-17T06:00:00Z",
-  "application": { "name": "Rusty CD Ripper", "version": "0.1.0", "policyVersion": "secure-v1" },
-  "drive": {
-    "vendor": "RCR", "model": "Sim", "firmware": "1.0", "transport": "virtual",
-    "offsetFrames": 0, "offsetSource": "measured_zero", "qualifiedForSecure": true
+  "application": {
+    "name": "Rusty CD Ripper",
+    "version": "0.1.0",
+    "policyVersion": "secure-v1",
+    "backends": { "drive": "simulated" }
   },
-  "disc": { "rawToc": {}, "audioLeadOutLba": 900, "musicBrainzDiscId": "x" },
-  "settings": { "mode": "secure", "requestedTargets": ["flac"] },
+  "drive": {
+    "vendor": "RCR",
+    "model": "Sim",
+    "firmware": "1.0",
+    "transport": "virtual",
+    "usbBridge": null,
+    "offsetFrames": 0,
+    "offsetUnits": "stereo_sample_frames",
+    "offsetSource": "measured_zero",
+    "cachePolicy": "non_caching_tested",
+    "qualifiedForSecure": true
+  },
+  "disc": {
+    "rawToc": {
+      "firstTrack": 1,
+      "lastTrack": 1,
+      "leadOutLba": 450,
+      "tracks": [
+        { "number": 1, "startLba": 0, "kind": "audio" }
+      ]
+    },
+    "audioLeadOutLba": 450,
+    "musicBrainzDiscId": "synthetic",
+    "accurateRipDiscId": null,
+    "releaseMbid": null,
+    "mediumPosition": null,
+    "catalogNumber": null,
+    "barcode": null
+  },
+  "settings": { "mode": "secure", "requestedTargets": ["flac"], "offline": true },
   "selection": { "selectedTracks": [1], "omittedTracks": [], "fullDisc": true },
   "complete": true,
+  "completeLosslessArchive": true,
   "tracks": [
     {
       "number": 1,
@@ -19,8 +49,12 @@
       "frames": 264600,
       "pcmSha256": "c189a8728a078ad668885460b82986cd7d631e3e7a76334e1fe4302d6bbca09a",
       "extraction": {
-        "mode": "secure", "result": "secure_local", "minIndependentReads": 2,
-        "retries": 0, "unresolved": [], "recovered": []
+        "mode": "secure",
+        "result": "secure_local",
+        "minIndependentReads": 2,
+        "retries": 0,
+        "unresolved": [],
+        "recovered": []
       },
       "accurateRip": { "status": "not_checked", "reason": "disabled", "v1": null, "v2": null, "confidence": null },
       "artifacts": [

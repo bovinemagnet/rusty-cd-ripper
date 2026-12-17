@@ -587,4 +587,44 @@ mod tests {
         assert!(!report.contains("Exact Audio Copy"));
         assert!(report.contains("Omitted Tracks:   2"));
     }
+
+    #[test]
+    fn validates_committed_schema_and_fixture_samples() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap();
+
+        let schema_raw = std::fs::read_to_string(root.join("docs/schema/rip-v1.schema.json"))
+            .expect("schema exists");
+        let schema_json: serde_json::Value =
+            serde_json::from_str(&schema_raw).expect("valid JSON schema");
+        assert!(schema_json["properties"]["schemaVersion"].is_object());
+
+        let valid_raw = std::fs::read_to_string(root.join("fixtures/schema/valid-v1.json"))
+            .expect("valid sample exists");
+        let valid: RipManifestV1 = serde_json::from_str(&valid_raw).expect("parses valid sample");
+        assert!(valid.validate().is_ok());
+
+        let bad_trav_raw =
+            std::fs::read_to_string(root.join("fixtures/schema/invalid-path-traversal.json"))
+                .expect("invalid traversal sample exists");
+        let bad_trav: RipManifestV1 =
+            serde_json::from_str(&bad_trav_raw).expect("parses traversal sample");
+        assert!(matches!(
+            bad_trav.validate(),
+            Err(ManifestError::UnsafeArtifactPath(_))
+        ));
+
+        let bad_maj_raw =
+            std::fs::read_to_string(root.join("fixtures/schema/invalid-unknown-major.json"))
+                .expect("invalid major sample exists");
+        let bad_maj: RipManifestV1 =
+            serde_json::from_str(&bad_maj_raw).expect("parses major sample");
+        assert!(matches!(
+            bad_maj.validate(),
+            Err(ManifestError::UnsupportedMajorVersion(_))
+        ));
+    }
 }

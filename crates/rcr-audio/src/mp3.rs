@@ -175,6 +175,7 @@ pub fn build_id3v24_tag(tags: &TrackTags) -> Vec<u8> {
         push_text(&mut frames, b"TPOS", &tpos);
     }
     push_text(&mut frames, b"TDRC", &tags.date);
+    push_text(&mut frames, b"TDOR", &tags.original_date);
     push_text(&mut frames, b"TCON", &tags.genre);
     push_text(&mut frames, b"TCOM", &tags.composer);
     push_text(&mut frames, b"TSRC", &tags.isrc);

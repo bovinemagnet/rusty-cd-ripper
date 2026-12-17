@@ -246,6 +246,14 @@ impl TrackExtractor {
 
         let trimmed = trim_raw_sector_bytes(&raw_bytes, &plan)?.to_vec();
         let sha = sha256_hex(&trimmed);
+        let mut warnings =
+            vec!["Burst mode uses a single pass with no local secure consensus claim".into()];
+        if track.flags.pre_emphasis == rcr_core::TriState::True {
+            warnings.push(format!(
+                "Track {:02} carries pre-emphasis flag; original PCM retained unprocessed",
+                track.number.get()
+            ));
+        }
         Ok(TrackExtractionOutcome {
             result: ExtractionResult::Burst,
             pcm_bytes: Some(trimmed),
@@ -255,9 +263,7 @@ impl TrackExtractor {
             recovered: Vec::new(),
             unresolved: Vec::new(),
             test_and_copy_match: None,
-            warnings: vec![
-                "Burst mode uses a single pass with no local secure consensus claim".into(),
-            ],
+            warnings,
         })
     }
 

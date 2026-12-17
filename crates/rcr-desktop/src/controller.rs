@@ -36,6 +36,8 @@ pub enum InlineEditTarget {
     AlbumArtist,
     TrackTitle(usize),
     TrackArtist(usize),
+    ArchiveRoot,
+    PortableRoot,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +130,8 @@ pub struct DesktopController {
     pub archive_root: PathBuf,
     pub portable_root: Option<PathBuf>,
     pub journal_path: Option<PathBuf>,
+    pub cache_path: Option<PathBuf>,
+    pub ui_scale_pct: u16,
     pub offline_mode: bool,
     pub network_disclosure_acknowledged: bool,
 
@@ -183,6 +187,8 @@ impl DesktopController {
             archive_root,
             portable_root: None,
             journal_path: None,
+            cache_path: None,
+            ui_scale_pct: 100,
             offline_mode: true,
             network_disclosure_acknowledged: false,
             available_drives: drives,
@@ -222,6 +228,42 @@ impl DesktopController {
     pub fn with_journal_path(mut self, path: Option<PathBuf>) -> Self {
         self.journal_path = path;
         self
+    }
+
+    pub fn with_cache_path(mut self, path: Option<PathBuf>) -> Self {
+        self.cache_path = path;
+        self
+    }
+
+    /// Cycle accessible UI scale (`100%` -> `125%` -> `150%` -> `100%`, PRD §7 Accessibility).
+    pub fn cycle_ui_scale(&mut self) {
+        self.ui_scale_pct = match self.ui_scale_pct {
+            100 => 125,
+            125 => 150,
+            _ => 100,
+        };
+    }
+
+    /// Cycle screens via Tab for keyboard-only navigation (PRD §7 Accessibility).
+    pub fn cycle_screen(&mut self) {
+        self.screen = match self.screen {
+            AppScreen::FirstRun => AppScreen::Workspace,
+            AppScreen::Workspace => AppScreen::Review,
+            AppScreen::Review => AppScreen::History,
+            AppScreen::History => AppScreen::FirstRun,
+        };
+    }
+
+    /// Clear cached provider metadata separately from audio files and session history (PRD §7 Privacy).
+    pub fn clear_metadata_cache_keep_audio(&mut self) -> Result<(), String> {
+        if let Some(ref path) = self.cache_path {
+            let cache = rcr_providers::ProviderCache::open(path).map_err(|e| e.to_string())?;
+            cache.clear_all().map_err(|e| e.to_string())?;
+        }
+        self.release_candidates.clear();
+        self.status_banner =
+            "Metadata cache cleared (archived audio and session history untouched)".into();
+        Ok(())
     }
 
     pub fn refresh_drives(&mut self) {
@@ -485,6 +527,12 @@ impl DesktopController {
                 .get(idx)
                 .map(|r| r.artist.clone())
                 .unwrap_or_default(),
+            InlineEditTarget::ArchiveRoot => self.archive_root.display().to_string(),
+            InlineEditTarget::PortableRoot => self
+                .portable_root
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
         };
         self.active_edit = Some((target, initial));
     }
@@ -533,6 +581,24 @@ impl DesktopController {
                     if let Some(row) = self.track_rows.get_mut(idx) {
                         row.artist = value;
                     }
+                }
+            }
+            InlineEditTarget::ArchiveRoot => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.archive_root = PathBuf::from(trimmed);
+                    self.status_banner =
+                        format!("Archive root updated to {}", self.archive_root.display());
+                }
+            }
+            InlineEditTarget::PortableRoot => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    self.portable_root = None;
+                    self.status_banner = "Portable root disabled".into();
+                } else {
+                    self.portable_root = Some(PathBuf::from(trimmed));
+                    self.status_banner = format!("Portable root updated to {trimmed}");
                 }
             }
         }

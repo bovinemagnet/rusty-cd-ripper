@@ -132,6 +132,8 @@ pub struct RipRequest {
     pub resume_job_id: Option<String>,
     /// If true, simulate/extract without writing final audio files (for `rcr simulate`).
     pub dry_run_no_publish: bool,
+    /// Deterministic fault injection for MP3 derivative failure tests (FR-09, PRD §7).
+    pub simulate_mp3_failure: bool,
 }
 
 impl RipRequest {
@@ -152,6 +154,7 @@ impl RipRequest {
             fail_point: FailPoint::None,
             resume_job_id: None,
             dry_run_no_publish: false,
+            simulate_mp3_failure: false,
         }
     }
 }
@@ -389,6 +392,10 @@ impl RipService {
         let mut cue_entries: Vec<CueTrackEntry> = Vec::new();
         let mut portable_errors: Vec<String> = Vec::new();
         let mut portable_album_dir: Option<PathBuf> = None;
+        let mut portable_artifacts: Vec<serde_json::Value> = Vec::new();
+        let mut sibling_wav_album_dir: Option<PathBuf> = None;
+        let mut sibling_wav_artifacts: BTreeMap<TrackNumber, ArtifactManifest> = BTreeMap::new();
+        let mut sibling_wav_cue_entries: Vec<CueTrackEntry> = Vec::new();
 
         let staging_dir = tempfile::tempdir()?;
         let total_album_sectors: u32 = selected_tracks
@@ -757,49 +764,84 @@ impl RipService {
                                 codec.name(),
                             )?;
 
-                            if !use_sibling_wav {
-                                artifacts.push(ArtifactManifest {
-                                    relative_path: rel_file.to_string_lossy().to_string(),
-                                    codec: codec.name().into(),
-                                    byte_length: verified.byte_length,
-                                    file_sha256: verified.file_sha256,
-                                    decoded_pcm_sha256: Some(verified.decoded_pcm_sha256),
-                                    validation_outcome: FileValidationOutcome::FileChecked,
+                            let art = ArtifactManifest {
+                                relative_path: rel_file.to_string_lossy().to_string(),
+                                codec: codec.name().into(),
+                                byte_length: verified.byte_length,
+                                file_sha256: verified.file_sha256,
+                                decoded_pcm_sha256: Some(verified.decoded_pcm_sha256),
+                                validation_outcome: FileValidationOutcome::FileChecked,
+                            };
+                            if use_sibling_wav {
+                                sibling_wav_album_dir = Some(target_root.join(&plan.album_rel_dir));
+                                sibling_wav_artifacts.insert(track_num, art);
+                                let t_meta = metadata.tracks.iter().find(|t| t.number == track_num);
+                                sibling_wav_cue_entries.push(CueTrackEntry {
+                                    number: track_num,
+                                    relative_filename: rel_file.to_string_lossy().to_string(),
+                                    title: t_meta
+                                        .map(|t| t.title.value.clone())
+                                        .unwrap_or_else(|| format!("Track {:02}", track_num.get())),
+                                    performer: t_meta
+                                        .map(|t| t.artist.value.clone())
+                                        .unwrap_or_else(|| metadata.album_artist.value.clone()),
+                                    isrc: track.isrc.clone(),
                                 });
+                            } else {
+                                artifacts.push(art);
                             }
                         }
                         AudioCodec::Mp3(preset) => {
                             // FR-09: Portable MP3 failure MUST NOT invalidate the lossless archive!
-                            let port_root = req.portable_root.clone().unwrap_or_else(|| {
-                                req.archive_root
-                                    .parent()
-                                    .unwrap_or(&req.archive_root)
-                                    .join("Portable")
-                            });
-                            match encode_and_publish_mp3_from_spool(
-                                &spool,
-                                track.frames,
-                                track_num,
-                                preset,
-                                &tags,
-                                &metadata,
-                                &req.naming,
-                                &selected_tracks,
-                                &port_root,
-                                staging_dir.path(),
-                                req.resume_job_id.is_some(),
-                            ) {
-                                Ok(dir) => {
-                                    portable_album_dir = Some(dir);
-                                }
-                                Err(err) => {
-                                    let msg = format!(
-                                        "Portable MP3 ({}) failed for track {:02} (lossless archive intact): {err}",
-                                        preset.label(),
-                                        track_num.get()
-                                    );
-                                    all_warnings.push(msg.clone());
-                                    portable_errors.push(msg);
+                            if req.simulate_mp3_failure {
+                                let msg = format!(
+                                    "Portable MP3 ({}) failed for track {:02} (lossless archive intact): simulated MP3 encoder failure",
+                                    preset.label(),
+                                    track_num.get()
+                                );
+                                all_warnings.push(msg.clone());
+                                portable_errors.push(msg);
+                            } else {
+                                let port_root = req.portable_root.clone().unwrap_or_else(|| {
+                                    req.archive_root
+                                        .parent()
+                                        .unwrap_or(&req.archive_root)
+                                        .join("Portable")
+                                });
+                                match encode_and_publish_mp3_from_spool(
+                                    &spool,
+                                    track.frames,
+                                    track_num,
+                                    preset,
+                                    &tags,
+                                    &metadata,
+                                    &req.naming,
+                                    &selected_tracks,
+                                    &port_root,
+                                    staging_dir.path(),
+                                    req.resume_job_id.is_some(),
+                                ) {
+                                    Ok((dir, rel_mp3, sha, bytes, decoded_frames)) => {
+                                        portable_album_dir = Some(dir);
+                                        portable_artifacts.push(serde_json::json!({
+                                            "trackNumber": track_num.get(),
+                                            "preset": preset.label(),
+                                            "relativePath": rel_mp3,
+                                            "fileSha256": sha,
+                                            "byteLength": bytes,
+                                            "decodedFrames": decoded_frames,
+                                            "bitExact": false,
+                                        }));
+                                    }
+                                    Err(err) => {
+                                        let msg = format!(
+                                            "Portable MP3 ({}) failed for track {:02} (lossless archive intact): {err}",
+                                            preset.label(),
+                                            track_num.get()
+                                        );
+                                        all_warnings.push(msg.clone());
+                                        portable_errors.push(msg);
+                                    }
                                 }
                             }
                         }
@@ -903,7 +945,12 @@ impl RipService {
             },
             settings: SettingsManifest {
                 mode: req.mode,
-                requested_targets: req.targets.iter().map(|c| c.name().to_string()).collect(),
+                requested_targets: req
+                    .targets
+                    .iter()
+                    .filter(|c| !(has_flac && **c == AudioCodec::Wav))
+                    .map(|c| c.name().to_string())
+                    .collect(),
                 offline: req.offline,
             },
             selection: SelectionManifest {
@@ -966,6 +1013,60 @@ impl RipService {
             let mp = archive_album_dir.join("album.rip.json");
             publish_manifest_snapshot(&manifest, &mp, req.fail_point)?;
             manifest_path = Some(mp);
+
+            // PRD §6: Sibling WAV root gets its own self-contained relative manifest, CUE, and report!
+            if let Some(ref wdir) = sibling_wav_album_dir
+                && !sibling_wav_artifacts.is_empty()
+            {
+                std::fs::create_dir_all(wdir)?;
+                let mut wav_manifest = manifest.clone();
+                wav_manifest.settings.requested_targets = vec!["wav".into()];
+                for tm in &mut wav_manifest.tracks {
+                    tm.artifacts = sibling_wav_artifacts
+                        .get(&tm.number)
+                        .cloned()
+                        .into_iter()
+                        .collect();
+                }
+                wav_manifest.complete_lossless_archive =
+                    wav_manifest.compute_complete_lossless_archive();
+                wav_manifest.validate()?;
+                if wav_manifest.complete
+                    && sibling_wav_cue_entries.len() == layout.audio_tracks.len()
+                    && let Ok(wcue) = generate_per_file_cue(
+                        &metadata,
+                        &mb_disc_id,
+                        &sibling_wav_cue_entries,
+                        true,
+                    )
+                {
+                    publish_bytes_no_clobber(wcue.as_bytes(), &wdir.join("album.cue"), true)?;
+                }
+                let wreport = render_text_report(&wav_manifest);
+                publish_bytes_no_clobber(wreport.as_bytes(), &wdir.join("album.rip.txt"), true)?;
+                publish_manifest_snapshot(
+                    &wav_manifest,
+                    &wdir.join("album.rip.json"),
+                    FailPoint::None,
+                )?;
+            }
+
+            // PRD §6: Separate derivative manifest under the portable root linking back to source job!
+            if let Some(ref pdir) = portable_album_dir
+                && !portable_artifacts.is_empty()
+            {
+                let pmanifest = serde_json::json!({
+                    "schemaVersion": "1.0",
+                    "sourceJobId": job_id,
+                    "createdUtc": Utc::now().to_rfc3339(),
+                    "musicBrainzDiscId": mb_disc_id,
+                    "releaseMbid": metadata.release_mbid,
+                    "artifacts": portable_artifacts,
+                });
+                if let Ok(bytes) = serde_json::to_vec_pretty(&pmanifest) {
+                    let _ = publish_bytes_no_clobber(&bytes, &pdir.join("portable.rip.json"), true);
+                }
+            }
         }
 
         let final_phase = if any_cancelled {
@@ -1170,7 +1271,7 @@ fn encode_and_publish_mp3_from_spool(
     portable_root: &Path,
     staging_dir: &Path,
     allow_reconcile: bool,
-) -> Result<PathBuf, AppError> {
+) -> Result<(PathBuf, String, String, u64, u64), AppError> {
     let plan = plan_album_paths(naming, metadata, selected_tracks, "mp3")?;
     let rel_file = &plan
         .track_rel_paths
@@ -1184,7 +1285,7 @@ fn encode_and_publish_mp3_from_spool(
         Box::new(Mp3Encoder::create(&staged_mp3, preset, tags.clone())?);
     spool.stream_frames(4096, |chunk| enc.write_frames(chunk))?;
     let staged = enc.finish()?;
-    verify_mp3_derivative(&staged.path, track_frames)?;
+    let (sha, byte_len, decoded_frames) = verify_mp3_derivative(&staged.path, track_frames)?;
 
     let dest = resolve_safe_destination(portable_root, &plan.album_rel_dir, rel_file)?;
     publish_file_no_clobber(
@@ -1194,7 +1295,13 @@ fn encode_and_publish_mp3_from_spool(
         allow_reconcile,
         FailPoint::None,
     )?;
-    Ok(portable_root.join(&plan.album_rel_dir))
+    Ok((
+        portable_root.join(&plan.album_rel_dir),
+        rel_file.to_string_lossy().to_string(),
+        sha,
+        byte_len,
+        decoded_frames,
+    ))
 }
 
 /// Compute a lightweight distributed PCM anchor hash (first, middle, last audio sector)

@@ -184,6 +184,20 @@ pub fn verify_mp3_derivative(
     expected_source_frames: u64,
 ) -> Result<(String, u64, u64), AudioError> {
     let (file_sha256, byte_length) = hash_file_sha256(path)?;
+    // Verify ID3v2.4 tag block header is present (FR-09: validate tags + decode + duration)
+    {
+        use std::io::Read;
+        let mut hdr = [0u8; 10];
+        let mut f = File::open(path)?;
+        f.read_exact(&mut hdr).map_err(|e| {
+            AudioError::FormatMismatch(format!("MP3 too short for ID3 header: {e}"))
+        })?;
+        if &hdr[0..3] != b"ID3" || hdr[3] != 4 {
+            return Err(AudioError::FormatMismatch(
+                "MP3 missing required ID3v2.4 tag block".into(),
+            ));
+        }
+    }
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();

@@ -4,6 +4,7 @@ use rcr_app::{Journal, RipService};
 use rcr_core::{ExtractionMode, JobEvent};
 use rcr_providers::{
     CoverArtClient, DEFAULT_CAA_BASE_URL, DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError,
+    ProviderCache,
 };
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
@@ -94,12 +95,18 @@ impl RustyCdRipperView {
             "l" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
                 self.start_background_lookup(cx);
             }
+            "tab" => {
+                self.controller.cycle_screen();
+                cx.notify();
+            }
             _ => {}
         }
     }
 
     fn start_background_lookup(&mut self, cx: &mut Context<Self>) {
-        if self.controller.offline_mode {
+        let offline = self.controller.offline_mode;
+        let cache_path = self.controller.cache_path.clone();
+        if offline && cache_path.is_none() {
             self.controller.status_banner =
                 "Offline mode active — zero network connections made (enable Online in Setup to look up MusicBrainz)"
                     .into();
@@ -117,8 +124,11 @@ impl RustyCdRipperView {
             return;
         };
 
-        self.controller.status_banner =
-            "Querying MusicBrainz (serial 1 req/s rate limit)...".into();
+        self.controller.status_banner = if offline {
+            "Checking local metadata cache (offline — zero network connections)...".into()
+        } else {
+            "Querying MusicBrainz (serial 1 req/s rate limit)...".into()
+        };
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -127,8 +137,9 @@ impl RustyCdRipperView {
                 .spawn(async move {
                     let rt = tokio::runtime::Runtime::new()
                         .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
-                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false)?;
-                    rt.block_on(client.lookup_disc(&layout, None))
+                    let cache = cache_path.as_deref().and_then(|p| ProviderCache::open(p).ok());
+                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, offline)?;
+                    rt.block_on(client.lookup_disc(&layout, cache.as_ref()))
                 })
                 .await;
 
@@ -136,19 +147,34 @@ impl RustyCdRipperView {
                 match res {
                     Ok(outcome) => {
                         let count = outcome.candidates.len();
+                        let stale_note = if outcome.stale_offline {
+                            " [stale offline cache]"
+                        } else if outcome.from_cache {
+                            " [cached]"
+                        } else {
+                            ""
+                        };
                         view.controller.release_candidates = outcome.candidates;
                         if count == 0 {
-                            view.controller.status_banner =
-                                "MusicBrainz returned no matching releases — edit fields manually"
-                                    .into();
+                            view.controller.status_banner = format!(
+                                "MusicBrainz returned no matching releases{stale_note} — edit fields manually"
+                            );
                         } else if count == 1 {
                             view.controller.select_release_candidate(0);
+                            if !stale_note.is_empty() {
+                                view.controller.status_banner.push_str(stale_note);
+                            }
                         } else {
                             // FR-10: Never silently pick between ambiguous releases!
                             view.controller.status_banner = format!(
-                                "Found {count} matching releases — select the exact pressing in the sidebar"
+                                "Found {count} matching releases{stale_note} — select the exact pressing in the sidebar"
                             );
                         }
+                    }
+                    Err(MusicBrainzError::OfflineMode) => {
+                        view.controller.status_banner =
+                            "Offline mode active — no cached release found (zero network connections made)"
+                                .into();
                     }
                     Err(e) => {
                         view.controller.status_banner =
@@ -390,18 +416,36 @@ impl RustyCdRipperView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(format!(
-                        "Archive Root: {}",
-                        self.controller.archive_root.display()
-                    ))
-                    .child(format!(
-                        "Portable Root: {}",
-                        self.controller
-                            .portable_root
-                            .as_ref()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "(disabled)".into())
-                    ))
+                    .child(
+                        div()
+                            .id("edit-archive-root")
+                            .child(format!(
+                                "Archive Root: {} [edit]",
+                                self.controller.archive_root.display()
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::ArchiveRoot);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("edit-portable-root")
+                            .child(format!(
+                                "Portable Root: {} [edit]",
+                                self.controller
+                                    .portable_root
+                                    .as_ref()
+                                    .map(|p| p.display().to_string())
+                                    .unwrap_or_else(|| "(disabled)".into())
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::PortableRoot);
+                                cx.notify();
+                            })),
+                    )
                     .child(format!(
                         "Network Mode: {}",
                         if self.controller.offline_mode {
@@ -464,6 +508,34 @@ impl RustyCdRipperView {
                             )
                             .child(
                                 div()
+                                    .id("btn-first-run-clear-cache")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child("Clear Metadata Cache (Keep Audio)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = this.controller.clear_metadata_cache_keep_audio();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-first-run-scale")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(format!("UI Scale: {}%", self.controller.ui_scale_pct))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.cycle_ui_scale();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
                                     .id("btn-first-run-continue")
                                     .px_3()
                                     .py_1()
@@ -479,6 +551,20 @@ impl RustyCdRipperView {
                             ),
                     ),
             );
+
+        if let Some((target, ref buf)) = self.controller.active_edit {
+            panel = panel.child(
+                div()
+                    .p_2()
+                    .rounded_md()
+                    .bg(rgb(accent))
+                    .text_color(rgb(0xFFFFFF))
+                    .child(format!(
+                        "Editing {:?}: \"{buf}_\" (Enter=save, Esc=cancel)",
+                        target
+                    )),
+            );
+        }
 
         for note in &self.controller.last_probe_notes {
             panel = panel.child(div().text_color(rgb(muted)).child(format!("  • {note}")));
@@ -1261,7 +1347,7 @@ impl Render for RustyCdRipperView {
                         .border_1()
                         .border_color(rgb(border))
                         .child(
-                            "# | Title | Artist | Duration | Extraction | Reference | File Check",
+                            "# | Title | Artist | Duration | Progress | Attempts | Extraction | Reference | File Check",
                         ),
                 );
 
@@ -1269,11 +1355,13 @@ impl Render for RustyCdRipperView {
                     let is_focused = idx == self.controller.focused_row;
                     let sel_mark = if row.selected { "[x]" } else { "[ ]" };
                     let line = format!(
-                        "{sel_mark} {:02} | {} | {} | {} | {} | {} | {}",
+                        "{sel_mark} {:02} | {} | {} | {} | {}% | {} | {} | {} | {}",
                         row.number.get(),
                         row.title,
                         row.artist,
                         row.duration_label,
+                        row.progress_pct,
+                        row.attempts,
                         row.extraction_badge,
                         row.reference_badge,
                         row.file_check_badge
@@ -1375,10 +1463,12 @@ impl Render for RustyCdRipperView {
             .border_color(rgb(border))
             .child(self.controller.status_banner.clone());
 
+        let scaled_font_px = 14.0 * (self.controller.ui_scale_pct as f32) / 100.0;
         div()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
+            .text_size(px(scaled_font_px))
             .flex()
             .flex_col()
             .bg(rgb(bg))
