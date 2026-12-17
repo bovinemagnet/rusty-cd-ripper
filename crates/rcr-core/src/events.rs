@@ -118,6 +118,29 @@ impl ProgressCoalescer {
     }
 }
 
+/// Estimate effective CD speed (in 1x = 75 sectors/sec) and stable ETA in milliseconds (PRD §3).
+/// Returns `eta_ms = None` until progress is stable (>= 3000 ms elapsed and >= 5% done) to avoid jitter.
+pub fn compute_speed_and_stable_eta(
+    sectors_done: u32,
+    sectors_total: u32,
+    elapsed_ms: u64,
+) -> (Option<f64>, Option<u64>) {
+    if sectors_done == 0 || elapsed_ms == 0 {
+        return (None, None);
+    }
+    let secs = (elapsed_ms as f64) / 1000.0;
+    let sectors_per_sec = (sectors_done as f64) / secs;
+    let speed_x = Some((sectors_per_sec / 75.0 * 10.0).round() / 10.0);
+
+    let stable = elapsed_ms >= 3_000 && sectors_total > 0 && (sectors_done * 20 >= sectors_total);
+    if !stable || sectors_done >= sectors_total {
+        return (speed_x, None);
+    }
+    let remaining = (sectors_total - sectors_done) as f64;
+    let eta_ms = ((remaining / sectors_per_sec) * 1000.0).round() as u64;
+    (speed_x, Some(eta_ms))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +196,22 @@ mod tests {
         )));
         // Progress at 100ms passes
         assert!(c.should_emit(&mk(5, 100, prog)));
+    }
+
+    #[test]
+    fn stable_eta_suppressed_early_and_computed_when_stable() {
+        // Too early (1s elapsed) -> speed present, ETA suppressed!
+        let (spd_early, eta_early) = compute_speed_and_stable_eta(150, 1000, 1_000);
+        assert_eq!(spd_early, Some(2.0));
+        assert_eq!(eta_early, None);
+
+        // Too little progress (1% done) -> ETA suppressed!
+        let (_spd_low, eta_low) = compute_speed_and_stable_eta(10, 1000, 5_000);
+        assert_eq!(eta_low, None);
+
+        // Stable (5s elapsed, 25% done -> 15s remaining) -> ETA reported!
+        let (spd, eta) = compute_speed_and_stable_eta(250, 1000, 5_000);
+        assert!(spd.is_some());
+        assert_eq!(eta, Some(15_000));
     }
 }

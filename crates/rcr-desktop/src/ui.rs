@@ -557,11 +557,68 @@ impl RustyCdRipperView {
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Generate Sanitized Diagnostic Report")
+                            .child("Save Sanitized Diagnostic Report")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.last_diagnostics_preview =
                                     this.controller.export_last_diagnostics();
+                                match this.controller.save_sanitized_diagnostics() {
+                                    Ok(p) => {
+                                        this.controller.status_banner =
+                                            format!("Saved sanitized report to {}", p.display());
+                                    }
+                                    Err(e) => {
+                                        this.controller.status_banner =
+                                            format!("Diagnostic preview ready (not saved: {e})");
+                                    }
+                                }
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-review-portable")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Re-encode Portable MP3 (V0)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match this
+                                    .controller
+                                    .reencode_last_archive_to_portable(rcr_audio::Mp3Preset::V0)
+                                {
+                                    Ok(files) => {
+                                        this.controller.status_banner = format!(
+                                            "Created {} portable MP3 file(s) from verified lossless archive (zero disc reads)",
+                                            files.len()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        this.controller.status_banner = format!(
+                                            "Portable MP3 unavailable (lossless archive intact): {e}"
+                                        );
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-review-open-folder")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Open Archive Folder")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(ref out) = this.controller.last_outcome {
+                                    let _ = open_folder_in_os(&out.archive_dir);
+                                    this.controller.status_banner =
+                                        format!("Opened {}", out.archive_dir.display());
+                                    cx.notify();
+                                }
                             })),
                     ),
             );
@@ -1062,6 +1119,50 @@ impl Render for RustyCdRipperView {
                         "Phase: {} ({}%)",
                         self.controller.active_phase_label, self.controller.album_progress_pct
                     )))
+                    .child(
+                        div()
+                            .text_color(rgb(muted))
+                            .child(self.controller.timing_summary_label()),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-undo")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(format!("Undo ({})", self.controller.undo_stack.len()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.undo_metadata_edit();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-discard")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(if self.controller.pending_discard_confirmation {
+                                        "Confirm Discard?"
+                                    } else {
+                                        "Discard Edits"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let confirmed =
+                                            this.controller.pending_discard_confirmation;
+                                        this.controller.request_discard_edits(confirmed);
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
                     .child(div().text_color(rgb(muted)).child(
                         "Keys: ↑/↓ focus, Space select, Enter expand, Cmd+R rip, Cmd+Z undo",
                     ));
@@ -1152,14 +1253,70 @@ impl Render for RustyCdRipperView {
                         .bg(rgb(surface))
                         .border_1()
                         .border_color(rgb(if is_focused { accent } else { border }))
-                        .child(line)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.controller.focused_row = idx;
-                            this.controller.toggle_row_expanded(idx);
-                            cx.notify();
-                        }));
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .child(div().id(("track-sel", idx)).child(line).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.controller.focused_row = idx;
+                                        this.controller.toggle_row_expanded(idx);
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .id(("track-toggle", idx))
+                                                .px_1()
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .child(if row.selected {
+                                                    "Deselect"
+                                                } else {
+                                                    "Select"
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.toggle_track_selection(idx);
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("track-edit", idx))
+                                                .px_1()
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .child("Edit")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.begin_inline_edit(
+                                                        InlineEditTarget::TrackTitle(idx),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        ),
+                                ),
+                        );
 
                     if row.expanded {
+                        let timeline = row.compact_timeline_symbols();
+                        let timeline_color = if !row.unresolved_ranges.is_empty() {
+                            0xDC2626
+                        } else if !row.recovered_ranges.is_empty() {
+                            0xD97706
+                        } else {
+                            0x16A34A
+                        };
+                        row_el = row_el.child(
+                            div()
+                                .text_color(rgb(timeline_color))
+                                .child(format!("  Timeline: {timeline}")),
+                        );
                         let details = row.problem_details_text();
                         if details.is_empty() {
                             row_el = row_el.child("  No problem ranges recorded.");
@@ -1196,4 +1353,20 @@ impl Render for RustyCdRipperView {
             .child(body)
             .child(footer)
     }
+}
+
+fn open_folder_in_os(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open").arg(path).spawn()?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open").arg(path).spawn()?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer").arg(path).spawn()?;
+    }
+    Ok(())
 }

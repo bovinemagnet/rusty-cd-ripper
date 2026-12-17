@@ -155,6 +155,8 @@ fn desktop_workspace_preserves_edits_undo_separate_badges_and_problem_timeline()
     assert_eq!(ctrl.track_rows[1].file_check_badge, "Not published");
 
     // Problem timeline text lists both recovered and unresolved regions with track time & LBA
+    assert!(ctrl.track_rows[0].compact_timeline_symbols().contains('R'));
+    assert!(ctrl.track_rows[1].compact_timeline_symbols().contains('!'));
     let t1_details = ctrl.track_rows[0].problem_details_text();
     assert!(
         t1_details
@@ -167,6 +169,10 @@ fn desktop_workspace_preserves_edits_undo_separate_badges_and_problem_timeline()
             .iter()
             .any(|l| l.contains("[UNRESOLVED]") && l.contains("LBA 460..461"))
     );
+
+    // Save sanitized diagnostic report to archive folder
+    let diag_path = ctrl.save_sanitized_diagnostics().unwrap();
+    assert!(diag_path.exists());
 
     // Affected tracks for retry lists ONLY Track 2!
     assert_eq!(

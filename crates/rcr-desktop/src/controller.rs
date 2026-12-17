@@ -58,6 +58,36 @@ pub struct TrackRowState {
 }
 
 impl TrackRowState {
+    /// Compact symbol-coded timeline string (accessible alternative to colour, PRD §3 & §7):
+    /// `=` clean, `R` recovered, `!` unresolved.
+    pub fn compact_timeline_symbols(&self) -> String {
+        if self.unresolved_ranges.is_empty() && self.recovered_ranges.is_empty() {
+            return "[====================] clean".into();
+        }
+        let mut bar = String::from("[");
+        let rec_count = self.recovered_ranges.len().min(6);
+        let unres_count = self.unresolved_ranges.len().min(6);
+        let clean_count = 20usize.saturating_sub(rec_count + unres_count);
+        for _ in 0..clean_count / 2 {
+            bar.push('=');
+        }
+        for _ in 0..rec_count {
+            bar.push('R');
+        }
+        for _ in 0..unres_count {
+            bar.push('!');
+        }
+        for _ in 0..(clean_count - clean_count / 2) {
+            bar.push('=');
+        }
+        bar.push_str(&format!(
+            "] {} recovered, {} unresolved",
+            self.recovered_ranges.len(),
+            self.unresolved_ranges.len()
+        ));
+        bar
+    }
+
     /// Text-only alternative to colour timeline listing recovered and unresolved regions in track time & LBA (PRD §3 & §7).
     pub fn problem_details_text(&self) -> Vec<String> {
         let mut lines = Vec::new();
@@ -124,6 +154,9 @@ pub struct DesktopController {
     pub control: ExtractionControl,
     pub active_phase_label: String,
     pub album_progress_pct: u8,
+    pub effective_speed_x: Option<f64>,
+    pub elapsed_ms: u64,
+    pub stable_eta_ms: Option<u64>,
     pub status_banner: String,
     pub last_diagnostics_preview: Option<String>,
 
@@ -171,6 +204,9 @@ impl DesktopController {
             control: ExtractionControl::default(),
             active_phase_label: "Idle".into(),
             album_progress_pct: 0,
+            effective_speed_x: None,
+            elapsed_ms: 0,
+            stable_eta_ms: None,
             status_banner: "Ready — offline mode active (no network connections will be made)"
                 .into(),
             last_diagnostics_preview: None,
@@ -374,9 +410,14 @@ impl DesktopController {
                 album_sectors_done,
                 album_sectors_total,
                 attempts,
-                ..
+                speed_x,
+                elapsed_ms,
+                eta_ms,
             } => {
                 self.active_phase_label = format!("{phase:?}");
+                self.effective_speed_x = *speed_x;
+                self.elapsed_ms = *elapsed_ms;
+                self.stable_eta_ms = *eta_ms;
                 if *album_sectors_total > 0 {
                     self.album_progress_pct = ((*album_sectors_done as u64 * 100)
                         / *album_sectors_total as u64)
@@ -783,6 +824,60 @@ impl DesktopController {
         self.last_outcome
             .as_ref()
             .map(|o| export_sanitized_diagnostics(&o.manifest))
+    }
+
+    /// Save privacy-sanitized diagnostic report into the archive directory (PRD §3 Review, §7 Privacy).
+    pub fn save_sanitized_diagnostics(&self) -> Result<PathBuf, AppError> {
+        let Some(ref out) = self.last_outcome else {
+            return Err(AppError::InvalidSelection(
+                "no completed session available for diagnostic export".into(),
+            ));
+        };
+        let text = export_sanitized_diagnostics(&out.manifest);
+        std::fs::create_dir_all(&out.archive_dir)?;
+        let path = out.archive_dir.join("diagnostic-report.txt");
+        std::fs::write(&path, text)?;
+        Ok(path)
+    }
+
+    /// Re-encode portable MP3 copies from the verified lossless archive with zero optical reads (PRD §3 Review, FR-09).
+    pub fn reencode_last_archive_to_portable(
+        &self,
+        preset: rcr_audio::Mp3Preset,
+    ) -> Result<Vec<PathBuf>, AppError> {
+        let mp = self
+            .last_outcome
+            .as_ref()
+            .and_then(|o| o.manifest_path.as_ref())
+            .ok_or_else(|| {
+                AppError::InvalidSelection("no published lossless manifest to re-encode".into())
+            })?;
+        let portable_root = self.portable_root.clone().unwrap_or_else(|| {
+            self.archive_root
+                .parent()
+                .unwrap_or(&self.archive_root)
+                .join("Portable")
+        });
+        self.service.reencode_portable_from_manifest(
+            mp,
+            preset,
+            &portable_root,
+            self.metadata.as_ref(),
+        )
+    }
+
+    /// Format live speed/elapsed/ETA line showing ETA only when stable (PRD §3).
+    pub fn timing_summary_label(&self) -> String {
+        let speed = self
+            .effective_speed_x
+            .map(|s| format!("{s:.1}x"))
+            .unwrap_or_else(|| "—".into());
+        let elapsed_s = self.elapsed_ms / 1000;
+        let eta = self
+            .stable_eta_ms
+            .map(|ms| format!("{}s", ms / 1000))
+            .unwrap_or_else(|| "stabilizing…".into());
+        format!("Speed: {speed} | Elapsed: {elapsed_s}s | ETA: {eta}")
     }
 
     pub fn affected_tracks_for_retry(&self) -> Vec<TrackNumber> {

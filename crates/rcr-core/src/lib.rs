@@ -24,7 +24,7 @@ pub use drive::{
     C2Availability, DiscSnapshot, Drive, DriveError, IoProvenance, Observation, ObservationStatus,
     ReadFlags, ReadRequest,
 };
-pub use events::{EventKind, JobEvent, JobPhase, ProgressCoalescer};
+pub use events::{EventKind, JobEvent, JobPhase, ProgressCoalescer, compute_speed_and_stable_eta};
 pub use evidence::{
     CandidateVotes, EvidenceIndependence, ExtractionMode, ExtractionResult, NextAction,
     ProblemCause, ProblemOutcome, ProblemRange, SectorEvidence, SectorPolicy, SecurePolicyConfig,

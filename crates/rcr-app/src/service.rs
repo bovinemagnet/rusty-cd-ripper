@@ -527,6 +527,8 @@ impl RipService {
                 } else {
                     JobPhase::Reading
                 };
+                let (speed_x, eta_ms) =
+                    rcr_core::compute_speed_and_stable_eta(done, total, elapsed_ms);
                 emit(
                     Some(track_num),
                     EventKind::Progress {
@@ -536,9 +538,9 @@ impl RipService {
                         album_sectors_done: album_sectors_done + done,
                         album_sectors_total: total_album_sectors,
                         attempts,
-                        speed_x: None,
+                        speed_x,
                         elapsed_ms,
-                        eta_ms: None,
+                        eta_ms,
                     },
                 );
             };
