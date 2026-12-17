@@ -157,6 +157,21 @@ fn desktop_workspace_preserves_edits_undo_separate_badges_and_problem_timeline()
     // Problem timeline text lists both recovered and unresolved regions with track time & LBA
     assert!(ctrl.track_rows[0].compact_timeline_symbols().contains('R'));
     assert!(ctrl.track_rows[1].compact_timeline_symbols().contains('!'));
+    let counts = ctrl.review_result_counts().unwrap();
+    assert_eq!(counts.recovered_local, 1);
+    assert_eq!(counts.unresolved_or_interrupted, 1);
+    let explanations = ctrl.review_actionable_explanations();
+    assert!(
+        explanations
+            .iter()
+            .any(|l| l.contains("Track 2 has inconsistent reads")
+                && l.contains("No archive file was published"))
+    );
+    assert!(
+        explanations
+            .iter()
+            .any(|l| l.contains("Track 1 recovered locally"))
+    );
     let t1_details = ctrl.track_rows[0].problem_details_text();
     assert!(
         t1_details
@@ -352,4 +367,29 @@ fn desktop_first_run_roots_scale_screen_cycle_and_cache_clear_keep_audio_and_his
     let s0 = ctrl.screen;
     ctrl.cycle_screen();
     assert_ne!(ctrl.screen, s0);
+
+    // Review counts-by-result reflect 2 secure_local + 2 file_checked tracks (PRD §3)
+    let counts = ctrl.review_result_counts().unwrap();
+    assert_eq!(counts.secure_local, 2);
+    assert_eq!(counts.file_checked, 2);
+    assert_eq!(counts.unresolved_or_interrupted, 0);
+
+    // Manual offset persists in SQLite and NEVER qualifies an unqualified drive (FR-03, ADR-03)
+    ctrl.active_profile.as_mut().unwrap().caps.cache_policy = rcr_core::CachePolicy::Unknown;
+    ctrl.set_manual_offset(6).unwrap();
+    assert!(!ctrl.active_profile.as_ref().unwrap().qualified_for_secure());
+    assert_eq!(
+        ctrl.active_profile.as_ref().unwrap().offset.source(),
+        rcr_core::OffsetSource::ManualDeclaration
+    );
+    let persisted = Journal::open(&db_path)
+        .unwrap()
+        .get_drive_profile(&ctrl.active_profile.as_ref().unwrap().key.canonical_id())
+        .unwrap()
+        .unwrap();
+    assert_eq!(persisted.offset.effective_frames(), 6);
+    assert_eq!(
+        persisted.offset.source(),
+        rcr_core::OffsetSource::ManualDeclaration
+    );
 }

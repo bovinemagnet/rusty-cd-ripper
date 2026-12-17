@@ -21,3 +21,11 @@
 ## Portable MP3 Encoding Unavailable
 - **Why**: Optional MP3 derivatives require `lame` on `PATH`.
 - **Action**: Install LAME (`brew install lame` on macOS, `apt install lame` / `pacman -S lame` on Linux). MP3 failure never affects or invalidates your lossless FLAC/WAV archive.
+
+## Optical Drive Permissions (Linux & macOS)
+- **Linux**: Ensure your user belongs to the `cdrom` or `optical` group (e.g. `sudo usermod -aG optical $USER` on Arch/Garuda, then re-login). Never run the GPUI desktop app permanently as `root`.
+- **macOS**: Raw optical devices (`/dev/rdiskN`) are owned by the logged-in console user (`operator` group) when an audio CD is mounted. If access is denied, ensure no other disc ripper holds an exclusive lock on the drive.
+
+## Clearing Metadata Cache or Session History Without Deleting Audio
+- **Desktop**: Use **Clear Metadata Cache (Keep Audio)** on the **Setup** screen, or **Clear History (Keep Audio)** on the **History** screen.
+- **CLI**: Run `rcr clear-cache --cache-db <PATH>` or `rcr clear-history --db <PATH>`. Neither command modifies archived audio files.

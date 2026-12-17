@@ -112,6 +112,8 @@ struct RipArgs {
     #[arg(long)]
     output: PathBuf,
     #[arg(long)]
+    wav_output: Option<PathBuf>,
+    #[arg(long)]
     portable_output: Option<PathBuf>,
     #[arg(long, value_delimiter = ',')]
     tracks: Option<Vec<u8>>,
@@ -129,6 +131,16 @@ struct RipArgs {
     artist: Option<String>,
     #[arg(long)]
     date: Option<String>,
+    #[arg(long)]
+    original_date: Option<String>,
+    #[arg(long)]
+    genre: Option<String>,
+    #[arg(long)]
+    disc_number: Option<u16>,
+    #[arg(long)]
+    disc_total: Option<u16>,
+    #[arg(long)]
+    compilation: bool,
     #[arg(long)]
     cover: Option<PathBuf>,
     #[arg(long)]
@@ -181,16 +193,34 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Look up MusicBrainz release candidates for an inserted disc (respecting offline & 1 req/s rate limit).
+    /// Look up MusicBrainz release candidates by disc TOC, barcode, or free-text query (FR-10).
     Lookup {
         #[arg(long)]
         drive: String,
         #[arg(long)]
         fixture: Option<PathBuf>,
         #[arg(long)]
+        barcode: Option<String>,
+        #[arg(long)]
+        query: Option<String>,
+        #[arg(long)]
         cache_db: Option<PathBuf>,
         #[arg(long)]
         offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear cached MusicBrainz metadata separately from audio and rip history (PRD §7 Privacy).
+    ClearCache {
+        #[arg(long)]
+        cache_db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear recorded rip session history without deleting archived audio files (PRD §7 Privacy).
+    ClearHistory {
+        #[arg(long)]
+        db: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -467,6 +497,8 @@ fn run(cli: Cli) -> u8 {
         Commands::Lookup {
             drive,
             fixture,
+            barcode,
+            query,
             cache_db,
             offline,
             json,
@@ -500,7 +532,14 @@ fn run(cli: Cli) -> u8 {
                 }
             };
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            match rt.block_on(client.lookup_disc(&snap.layout, cache.as_ref())) {
+            let lookup_res = if let Some(ref bc) = barcode {
+                rt.block_on(client.lookup_by_barcode(bc, &snap.layout))
+            } else if let Some(ref q) = query {
+                rt.block_on(client.search_releases(q, &snap.layout))
+            } else {
+                rt.block_on(client.lookup_disc(&snap.layout, cache.as_ref()))
+            };
+            match lookup_res {
                 Ok(outcome) => {
                     if json {
                         println!(
@@ -556,6 +595,52 @@ fn run(cli: Cli) -> u8 {
                     EXIT_IO_FAILURE
                 }
             }
+        }
+
+        Commands::ClearCache { cache_db, json } => {
+            let cache = match ProviderCache::open(&cache_db) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            if let Err(e) = cache.clear_all() {
+                eprintln!("error: {e}");
+                return EXIT_IO_FAILURE;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "cleared": "metadata_cache", "audioUntouched": true })
+                );
+            } else {
+                println!("Metadata cache cleared (audio files and rip history untouched).");
+            }
+            EXIT_OK
+        }
+
+        Commands::ClearHistory { db, json } => {
+            let journal = match Journal::open(&db) {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            if let Err(e) = journal.clear_history() {
+                eprintln!("error: {e}");
+                return EXIT_IO_FAILURE;
+            }
+            if json {
+                println!(
+                    "{}",
+                    serde_json::json!({ "cleared": "history", "audioUntouched": true })
+                );
+            } else {
+                println!("Session history cleared (archived audio files untouched).");
+            }
+            EXIT_OK
         }
 
         Commands::History { db, json } => {
@@ -628,6 +713,7 @@ fn run(cli: Cli) -> u8 {
                 format,
                 mp3,
                 output,
+                wav_output,
                 portable_output,
                 tracks,
                 db,
@@ -637,6 +723,11 @@ fn run(cli: Cli) -> u8 {
                 album,
                 artist,
                 date,
+                original_date,
+                genre,
+                disc_number,
+                disc_total,
+                compilation,
                 cover,
                 offline,
                 json,
@@ -675,6 +766,11 @@ fn run(cli: Cli) -> u8 {
                 || album.is_some()
                 || artist.is_some()
                 || date.is_some()
+                || original_date.is_some()
+                || genre.is_some()
+                || disc_number.is_some()
+                || disc_total.is_some()
+                || compilation
                 || cover.is_some();
             if has_meta_opts && let Ok(snap) = active_drive.inspect() {
                 let disc_id = musicbrainz_disc_id(&snap.layout).unwrap_or_default();
@@ -712,6 +808,24 @@ fn run(cli: Cli) -> u8 {
                 if let Some(ref d) = date {
                     meta.release_date.set_manual(d);
                 }
+                if let Some(ref od) = original_date {
+                    meta.original_date.set_manual(od);
+                }
+                if let Some(ref g) = genre {
+                    meta.genre.set_manual(g);
+                }
+                if let Some(dn) = disc_number {
+                    meta.disc_number = dn.max(1);
+                }
+                if let Some(dt) = disc_total {
+                    meta.disc_total = dt.max(meta.disc_number);
+                }
+                if compilation {
+                    meta.is_compilation = true;
+                    if artist.is_none() {
+                        meta.album_artist.set_manual("Various Artists");
+                    }
+                }
                 if let Some(ref cover_path) = cover {
                     // FR-12: Missing or invalid cover leaves audio unaffected!
                     match std::fs::read(cover_path)
@@ -741,6 +855,7 @@ fn run(cli: Cli) -> u8 {
             let mut req = RipRequest::default_secure_flac(output);
             req.mode = mode.into();
             req.targets = build_targets(format, mp3.map(Into::into));
+            req.wav_root = wav_output;
             req.portable_root = portable_output;
             req.selected_tracks = selected_tracks;
             req.metadata = meta_opt;

@@ -34,10 +34,29 @@ pub enum ThemeMode {
 pub enum InlineEditTarget {
     AlbumTitle,
     AlbumArtist,
+    ReleaseDate,
+    Genre,
     TrackTitle(usize),
     TrackArtist(usize),
     ArchiveRoot,
     PortableRoot,
+    ManualOffset,
+    SearchQuery,
+}
+
+/// Separate count-by-result breakdown for the Review screen (PRD §3 & §5).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReviewResultCounts {
+    pub secure_local: usize,
+    pub recovered_local: usize,
+    pub repeated_unconfirmed: usize,
+    pub burst: usize,
+    pub unresolved_or_interrupted: usize,
+    pub file_checked: usize,
+    pub file_failed: usize,
+    pub reference_match: usize,
+    pub reference_mismatch: usize,
+    pub reference_not_checked: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +169,7 @@ pub struct DesktopController {
     pub release_candidates: Vec<ReleaseCandidate>,
     pub pending_discard_confirmation: bool,
     pub active_edit: Option<(InlineEditTarget, String)>,
+    pub pending_search_query: Option<String>,
 
     pub track_rows: Vec<TrackRowState>,
     pub focused_row: usize,
@@ -205,6 +225,7 @@ impl DesktopController {
             release_candidates: Vec::new(),
             pending_discard_confirmation: false,
             active_edit: None,
+            pending_search_query: None,
             track_rows: Vec::new(),
             focused_row: 0,
             is_ripping: false,
@@ -505,6 +526,128 @@ impl DesktopController {
         }
     }
 
+    pub fn toggle_compilation(&mut self) {
+        if let Some(ref mut meta) = self.metadata {
+            self.undo_stack.push(meta.clone());
+            meta.is_compilation = !meta.is_compilation;
+            if meta.is_compilation && !meta.album_artist.locked {
+                meta.album_artist.set_manual("Various Artists");
+            }
+            self.status_banner = if meta.is_compilation {
+                "Marked as compilation album (Various Artists)".into()
+            } else {
+                "Marked as single-artist album".into()
+            };
+        }
+    }
+
+    /// Persist a manual offset declaration for the active drive profile (FR-03, ADR-03).
+    /// Manual declarations alone NEVER qualify a drive for local secure rereads.
+    pub fn set_manual_offset(&mut self, offset_frames: i32) -> Result<(), AppError> {
+        let Some(ref mut profile) = self.active_profile else {
+            return Err(AppError::InvalidSelection("no active drive profile".into()));
+        };
+        profile.offset = rcr_core::OffsetCorrection::Known {
+            frames: offset_frames,
+            source: rcr_core::OffsetSource::ManualDeclaration,
+            calibrated_utc: Some(chrono::Utc::now()),
+        };
+        profile.evidence_date_utc = Some(chrono::Utc::now());
+        self.service.journal().upsert_drive_profile(profile)?;
+        self.status_banner = format!(
+            "Saved manual offset {:+} frames (source=manual_declaration; qualified_for_secure={})",
+            offset_frames,
+            profile.qualified_for_secure()
+        );
+        Ok(())
+    }
+
+    /// Compute separate count-by-result tallies for the Review screen (PRD §3 & §5).
+    pub fn review_result_counts(&self) -> Option<ReviewResultCounts> {
+        let out = self.last_outcome.as_ref()?;
+        let mut c = ReviewResultCounts::default();
+        for t in &out.manifest.tracks {
+            match t.extraction.result {
+                ExtractionResult::SecureLocal => c.secure_local += 1,
+                ExtractionResult::RecoveredLocal => c.recovered_local += 1,
+                ExtractionResult::RepeatedUnconfirmed => c.repeated_unconfirmed += 1,
+                ExtractionResult::Burst => c.burst += 1,
+                ExtractionResult::Unresolved
+                | ExtractionResult::Interrupted
+                | ExtractionResult::Cancelled => c.unresolved_or_interrupted += 1,
+            }
+            if t.artifacts.is_empty() {
+                // Pending or blocked publication
+            } else if t
+                .artifacts
+                .iter()
+                .all(|a| a.validation_outcome == FileValidationOutcome::FileChecked)
+            {
+                c.file_checked += 1;
+            } else {
+                c.file_failed += 1;
+            }
+            match t.accurate_rip.status {
+                rcr_core::AccurateRipStatus::Verified => c.reference_match += 1,
+                rcr_core::AccurateRipStatus::Mismatch => c.reference_mismatch += 1,
+                _ => c.reference_not_checked += 1,
+            }
+        }
+        Some(c)
+    }
+
+    /// Produce actionable track-level explanations in MM:SS.mmm track time (PRD §3 Review).
+    pub fn review_actionable_explanations(&self) -> Vec<String> {
+        let Some(ref out) = self.last_outcome else {
+            return Vec::new();
+        };
+        let mut lines = Vec::new();
+        for t in &out.manifest.tracks {
+            let tn = t.number.get();
+            if !t.extraction.unresolved.is_empty() {
+                let spans: Vec<String> = t
+                    .extraction
+                    .unresolved
+                    .iter()
+                    .map(|r| {
+                        let s = ((r.start_lba.0 - t.start_lba.0).max(0) as u64) * 588;
+                        let e = ((r.end_lba_exclusive.0 - t.start_lba.0).max(0) as u64) * 588;
+                        format!("{}–{}", format_track_time(s), format_track_time(e))
+                    })
+                    .collect();
+                lines.push(format!(
+                    "Track {tn} has inconsistent reads at {}. No archive file was published for track {tn}. Retry this track or retain the incomplete session.",
+                    spans.join(", ")
+                ));
+            } else if !t.extraction.recovered.is_empty() {
+                let spans: Vec<String> = t
+                    .extraction
+                    .recovered
+                    .iter()
+                    .map(|r| {
+                        let s = ((r.start_lba.0 - t.start_lba.0).max(0) as u64) * 588;
+                        let e = ((r.end_lba_exclusive.0 - t.start_lba.0).max(0) as u64) * 588;
+                        format!("{}–{}", format_track_time(s), format_track_time(e))
+                    })
+                    .collect();
+                lines.push(format!(
+                    "Track {tn} recovered locally after discrepancies at {} (review recorded ranges).",
+                    spans.join(", ")
+                ));
+            } else if t.extraction.result == ExtractionResult::RepeatedUnconfirmed {
+                lines.push(format!(
+                    "Track {tn} reads agreed but drive capability is unqualified (Repeated, unconfirmed). Calibrate offset/cache or try a qualified drive."
+                ));
+            }
+            if t.accurate_rip.status == rcr_core::AccurateRipStatus::Mismatch {
+                lines.push(format!(
+                    "Track {tn} has a Reference mismatch against AccurateRip — check pressing, boundaries, and drive correction."
+                ));
+            }
+        }
+        lines
+    }
+
     pub fn begin_inline_edit(&mut self, target: InlineEditTarget) {
         let initial = match target {
             InlineEditTarget::AlbumTitle => self
@@ -516,6 +659,16 @@ impl DesktopController {
                 .metadata
                 .as_ref()
                 .map(|m| m.album_artist.value.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::ReleaseDate => self
+                .metadata
+                .as_ref()
+                .map(|m| m.release_date.value.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::Genre => self
+                .metadata
+                .as_ref()
+                .map(|m| m.genre.value.clone())
                 .unwrap_or_default(),
             InlineEditTarget::TrackTitle(idx) => self
                 .track_rows
@@ -533,6 +686,12 @@ impl DesktopController {
                 .as_ref()
                 .map(|p| p.display().to_string())
                 .unwrap_or_default(),
+            InlineEditTarget::ManualOffset => self
+                .active_profile
+                .as_ref()
+                .map(|p| p.offset.effective_frames().to_string())
+                .unwrap_or_else(|| "0".into()),
+            InlineEditTarget::SearchQuery => String::new(),
         };
         self.active_edit = Some((target, initial));
     }
@@ -563,6 +722,18 @@ impl DesktopController {
                 if let Some(ref mut meta) = self.metadata {
                     self.undo_stack.push(meta.clone());
                     meta.album_artist.set_manual(value);
+                }
+            }
+            InlineEditTarget::ReleaseDate => {
+                if let Some(ref mut meta) = self.metadata {
+                    self.undo_stack.push(meta.clone());
+                    meta.release_date.set_manual(value);
+                }
+            }
+            InlineEditTarget::Genre => {
+                if let Some(ref mut meta) = self.metadata {
+                    self.undo_stack.push(meta.clone());
+                    meta.genre.set_manual(value);
                 }
             }
             InlineEditTarget::TrackTitle(idx) => {
@@ -599,6 +770,24 @@ impl DesktopController {
                 } else {
                     self.portable_root = Some(PathBuf::from(trimmed));
                     self.status_banner = format!("Portable root updated to {trimmed}");
+                }
+            }
+            InlineEditTarget::ManualOffset => match value.trim().parse::<i32>() {
+                Ok(frames) => {
+                    if let Err(e) = self.set_manual_offset(frames) {
+                        self.status_banner = format!("Offset update failed: {e}");
+                    }
+                }
+                Err(_) => {
+                    self.status_banner =
+                        "Invalid offset: enter a signed integer in stereo sample frames (e.g. +6 or -6)"
+                            .into();
+                }
+            },
+            InlineEditTarget::SearchQuery => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.pending_search_query = Some(trimmed.to_string());
                 }
             }
         }

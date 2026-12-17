@@ -10,6 +10,7 @@ mp3 = ["rcr-app/mp3"]
 accuraterip-online = ["rcr-app/accuraterip-online"]
 
 [dependencies]
+chrono.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 rcr-app.workspace = true
@@ -21,7 +22,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-chrono.workspace = true
 gpui = { workspace = true, features = ["test-support"] }
 image.workspace = true
 tempfile.workspace = true

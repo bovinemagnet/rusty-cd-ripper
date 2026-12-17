@@ -1,5 +1,8 @@
 use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMode};
-use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px, rgb};
+use gpui::{
+    Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Window, div, img,
+    prelude::*, px, rgb,
+};
 use rcr_app::{Journal, RipService};
 use rcr_core::{ExtractionMode, JobEvent};
 use rcr_providers::{
@@ -39,6 +42,9 @@ impl RustyCdRipperView {
             match ev.keystroke.key.as_str() {
                 "enter" => {
                     self.controller.commit_inline_edit();
+                    if let Some(q) = self.controller.pending_search_query.take() {
+                        self.start_background_search(q, cx);
+                    }
                     cx.notify();
                 }
                 "escape" => {
@@ -179,6 +185,71 @@ impl RustyCdRipperView {
                     Err(e) => {
                         view.controller.status_banner =
                             format!("MusicBrainz lookup unavailable (manual editing remains usable): {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_search(&mut self, query: String, cx: &mut Context<Self>) {
+        if self.controller.offline_mode {
+            self.controller.status_banner =
+                "Offline mode active — barcode/text search suppressed (enable Online in Setup)"
+                    .into();
+            cx.notify();
+            return;
+        }
+        let Some(layout) = self
+            .controller
+            .active_snapshot
+            .as_ref()
+            .map(|s| s.layout.clone())
+        else {
+            self.controller.status_banner = "No disc loaded for metadata search".into();
+            cx.notify();
+            return;
+        };
+
+        self.controller.status_banner = format!("Searching MusicBrainz for \"{query}\"...");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let rt = tokio::runtime::Runtime::new()
+                        .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false)?;
+                    let digits_only = !query.is_empty()
+                        && query
+                            .chars()
+                            .all(|c| c.is_ascii_digit() || c == '-' || c == ' ');
+                    if digits_only {
+                        rt.block_on(client.lookup_by_barcode(&query, &layout))
+                    } else {
+                        rt.block_on(client.search_releases(&query, &layout))
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(outcome) => {
+                        let count = outcome.candidates.len();
+                        view.controller.release_candidates = outcome.candidates;
+                        view.controller.status_banner = if count == 0 {
+                            "No matching releases found for search query".into()
+                        } else {
+                            format!(
+                                "Found {count} release(s) — select the exact pressing in the sidebar"
+                            )
+                        };
+                    }
+                    Err(e) => {
+                        view.controller.status_banner =
+                            format!("MusicBrainz search unavailable: {e}");
                     }
                 }
                 cx.notify();
@@ -490,6 +561,21 @@ impl RustyCdRipperView {
                             )
                             .child(
                                 div()
+                                    .id("btn-first-run-offset")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child("Declare Manual Offset")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .begin_inline_edit(InlineEditTarget::ManualOffset);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
                                     .id("btn-first-run-offline")
                                     .px_3()
                                     .py_1()
@@ -718,6 +804,53 @@ impl RustyCdRipperView {
                             })),
                     ),
             );
+
+        if let Some(counts) = self.controller.review_result_counts() {
+            panel = panel.child(
+                div()
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child("Result Counts (Separate Extraction / Reference / File Check):")
+                    .child(format!(
+                        "  Extraction — Secure locally: {} | Recovered locally: {} | Repeated, unconfirmed: {} | Burst: {} | Unresolved/interrupted: {}",
+                        counts.secure_local,
+                        counts.recovered_local,
+                        counts.repeated_unconfirmed,
+                        counts.burst,
+                        counts.unresolved_or_interrupted
+                    ))
+                    .child(format!(
+                        "  Reference — Match: {} | Mismatch: {} | Not checked/other: {}   ||   File Check — Checked: {} | Failed: {}",
+                        counts.reference_match,
+                        counts.reference_mismatch,
+                        counts.reference_not_checked,
+                        counts.file_checked,
+                        counts.file_failed
+                    )),
+            );
+        }
+
+        let explanations = self.controller.review_actionable_explanations();
+        if !explanations.is_empty() {
+            let mut exp_box = div()
+                .p_3()
+                .bg(rgb(surface))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child("Actionable Track Explanations:");
+            for line in explanations {
+                exp_box = exp_box.child(format!("  • {line}"));
+            }
+            panel = panel.child(exp_box);
+        }
 
         if let Some(ref rev) = self.controller.last_reverification {
             let mut rev_box = div()
@@ -1121,6 +1254,40 @@ impl Render for RustyCdRipperView {
                     .next()
                     .unwrap_or_else(|| "(no tracks selected)".into());
 
+                let album_date = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.release_date.value.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(none)".into());
+                let album_genre = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.genre.value.clone())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "(none)".into());
+                let is_compilation = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .is_some_and(|m| m.is_compilation);
+                let cover_image = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.cover_art.as_ref())
+                    .and_then(|c| {
+                        let fmt = match c.mime_type.as_str() {
+                            "image/png" => ImageFormat::Png,
+                            "image/jpeg" => ImageFormat::Jpeg,
+                            "image/webp" => ImageFormat::Webp,
+                            _ => return None,
+                        };
+                        Some(std::sync::Arc::new(Image::from_bytes(fmt, c.data.clone())))
+                    });
+
                 let mut sidebar = div()
                     .id("scroll-sidebar")
                     .w(px(290.0))
@@ -1133,7 +1300,20 @@ impl Render for RustyCdRipperView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_base().child("Album & Extraction Settings"))
+                    .child(div().text_base().child("Album & Extraction Settings"));
+
+                if let Some(cover_img) = cover_image {
+                    sidebar = sidebar.child(
+                        div()
+                            .w(px(120.0))
+                            .h(px(120.0))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(img(cover_img).w(px(120.0)).h(px(120.0))),
+                    );
+                }
+
+                sidebar = sidebar
                     .child(
                         div()
                             .id("edit-album-title")
@@ -1153,6 +1333,63 @@ impl Render for RustyCdRipperView {
                                     .begin_inline_edit(InlineEditTarget::AlbumArtist);
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div()
+                            .id("edit-album-date")
+                            .child(format!("Date: {album_date} [edit]"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::ReleaseDate);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("edit-album-genre")
+                            .child(format!("Genre: {album_genre} [edit]"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.begin_inline_edit(InlineEditTarget::Genre);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-toggle-compilation")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(if is_compilation {
+                                        "Compilation: Yes"
+                                    } else {
+                                        "Compilation: No"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.toggle_compilation();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-search-mb")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child("Search MB")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .begin_inline_edit(InlineEditTarget::SearchQuery);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()

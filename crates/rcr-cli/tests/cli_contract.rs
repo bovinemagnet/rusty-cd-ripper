@@ -319,6 +319,104 @@ fn cli_rip_with_metadata_and_valid_or_invalid_cover_art_follows_fr12() {
     assert!(!archive2.join("Test Band/No Cover Album/cover.jpg").exists());
 }
 
+#[test]
+fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
+    let dir = tempdir().unwrap();
+    let archive = dir.path().join("Archive");
+    let wav_root = dir.path().join("WAV");
+    let db = dir.path().join("rcr.sqlite");
+    let cache_db = dir.path().join("cache.sqlite");
+
+    // 1. Rip dual FLAC + sibling WAV compilation disc 2/2 with full metadata flags
+    let rip_out = Command::new(rcr_bin())
+        .args([
+            "rip",
+            "--drive",
+            "sim:golden",
+            "--mode",
+            "secure",
+            "--format",
+            "both",
+            "--output",
+            archive.to_str().unwrap(),
+            "--wav-output",
+            wav_root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--album",
+            "Night Sessions",
+            "--date",
+            "1998",
+            "--original-date",
+            "1997",
+            "--genre",
+            "Electronic",
+            "--disc-number",
+            "2",
+            "--disc-total",
+            "2",
+            "--compilation",
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rip_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&rip_out.stderr)
+    );
+    let flac_dir = archive.join("Various Artists/1998 - Night Sessions/Disc 02");
+    let wav_dir = wav_root.join("Various Artists/1998 - Night Sessions/Disc 02");
+    assert!(flac_dir.join("album.rip.json").exists());
+    assert!(wav_dir.join("album.rip.json").exists());
+    assert!(wav_dir.join("album.cue").exists());
+
+    // 2. Offline barcode lookup makes zero network calls and returns exit 0
+    let bc_out = Command::new(rcr_bin())
+        .args([
+            "lookup",
+            "--drive",
+            "sim:golden",
+            "--barcode",
+            "07599258542",
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bc_out.status.code(), Some(0));
+    let bc_json: serde_json::Value = serde_json::from_slice(&bc_out.stdout).unwrap();
+    assert_eq!(bc_json["offline"], true);
+
+    // 3. Clear cache and clear history leave archived audio intact (PRD §7 Privacy)
+    let cc_out = Command::new(rcr_bin())
+        .args([
+            "clear-cache",
+            "--cache-db",
+            cache_db.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cc_out.status.code(), Some(0));
+
+    let ch_out = Command::new(rcr_bin())
+        .args(["clear-history", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ch_out.status.code(), Some(0));
+    assert!(flac_dir.join("album.rip.json").exists());
+
+    let hist_after = Command::new(rcr_bin())
+        .args(["history", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_after.stdout).unwrap();
+    assert!(hist_json.as_array().unwrap().is_empty());
+}
+
 fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {
