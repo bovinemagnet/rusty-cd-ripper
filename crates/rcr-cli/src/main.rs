@@ -1,7 +1,7 @@
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use rcr_app::{AppError, Journal, RipRequest, RipService};
-use rcr_audio::{AudioCodec, Mp3Preset};
+use rcr_audio::{AudioCodec, Mp3Preset, analyze_lossless_file_listening_advice};
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
     OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, musicbrainz_disc_id,
@@ -267,6 +267,12 @@ enum Commands {
         preset: Mp3PresetArg,
         #[arg(long)]
         output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run non-destructive listening-advice analysis (peak, clipping, clicks, dropouts) on an archived FLAC/WAV file (PRD §8 #2).
+    Analyze {
+        file: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -930,6 +936,33 @@ fn run(cli: Cli) -> u8 {
                 Err(e) => map_app_error(e),
             }
         }
+
+        Commands::Analyze { file, json } => match analyze_lossless_file_listening_advice(&file) {
+            Ok(report) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                } else {
+                    println!(
+                        "Listening Advice for {} ({} frames):",
+                        file.display(),
+                        report.total_frames
+                    );
+                    println!(
+                        "  Peak Level:   {} ({}/32768)",
+                        report.peak_percent, report.peak_sample
+                    );
+                    println!("  Clipped Runs: {}", report.clipped_runs.len());
+                    println!("  Click Events: {}", report.click_events.len());
+                    println!("  Dropouts:     {}", report.dropout_runs.len());
+                    println!("  Notice:       {}", report.notice);
+                }
+                EXIT_OK
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                EXIT_IO_FAILURE
+            }
+        },
     }
 }
 

@@ -552,3 +552,39 @@ fn mmc_cdb_builders_sense_decoder_and_probe() {
     assert!(report.repeat_read_stable);
     assert!(report.qualified_for_secure);
 }
+
+#[test]
+fn cancel_acknowledges_well_within_prd_section_7_250ms_target() {
+    let mut drive = SimulatedDrive::from_fixture("sim-cancel-lat", FixtureConfig::default());
+    let snap = drive.inspect().unwrap();
+    let mut ext = TrackExtractor::default();
+    let ctrl = ExtractionControl::default();
+    let cancel_handle = ctrl.cancel.clone();
+    let mut cancelled_at: Option<std::time::Instant> = None;
+
+    let mut progress = |done: u32, _total: u32, _attempts: u32, _retrying: bool| {
+        if done >= 16 && cancelled_at.is_none() {
+            cancelled_at = Some(std::time::Instant::now());
+            cancel_handle.store(true, Ordering::SeqCst);
+        }
+    };
+    let out = ext
+        .extract_track(
+            &mut drive,
+            &snap,
+            &snap.layout.audio_tracks[0],
+            ExtractionMode::Secure,
+            &ctrl,
+            Some(&mut progress),
+        )
+        .unwrap();
+    let ack_elapsed = cancelled_at
+        .expect("cancel triggered during read")
+        .elapsed();
+    assert_eq!(out.result, ExtractionResult::Cancelled);
+    assert!(
+        ack_elapsed < std::time::Duration::from_millis(250),
+        "cancel ack took {:?} (>= 250 ms PRD §7 budget)",
+        ack_elapsed
+    );
+}

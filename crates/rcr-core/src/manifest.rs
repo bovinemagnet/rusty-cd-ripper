@@ -157,6 +157,8 @@ pub struct TrackManifest {
     pub end_lba_exclusive: Lba,
     pub frames: u64,
     pub pcm_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peak_sample: Option<u16>,
     pub extraction: ExtractionManifest,
     pub accurate_rip: AccurateRipManifest,
     pub artifacts: Vec<ArtifactManifest>,
@@ -410,6 +412,10 @@ pub fn render_text_report(manifest: &RipManifestV1) -> String {
         if let Some(ref sha) = t.pcm_sha256 {
             out.push_str(&format!("  PCM SHA256: {sha}\n"));
         }
+        if let Some(peak) = t.peak_sample {
+            let pct = (peak as f64 / 32_768.0) * 100.0;
+            out.push_str(&format!("  Peak Level: {pct:.2}% ({peak}/32768)\n"));
+        }
         for r in &t.extraction.recovered {
             let rel_start_frames = ((r.start_lba.0 - t.start_lba.0).max(0) as u64) * 588;
             let rel_end_frames = ((r.end_lba_exclusive.0 - t.start_lba.0).max(0) as u64) * 588;
@@ -531,6 +537,7 @@ mod tests {
                 end_lba_exclusive: Lba(450),
                 frames: 264_600,
                 pcm_sha256: Some(GOLDEN_TRACK1_SHA256.into()),
+                peak_sample: Some(32_768),
                 extraction: ExtractionManifest {
                     mode: ExtractionMode::Secure,
                     result: ExtractionResult::SecureLocal,

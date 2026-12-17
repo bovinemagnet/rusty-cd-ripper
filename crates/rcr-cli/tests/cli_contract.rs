@@ -373,6 +373,29 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
     assert!(wav_dir.join("album.rip.json").exists());
     assert!(wav_dir.join("album.cue").exists());
 
+    // 1b. Non-destructive `rcr analyze` reports exact digital peak and listening-advice notice (PRD §8 #2)
+    let rip_json: serde_json::Value = serde_json::from_slice(&rip_out.stdout).unwrap();
+    assert!(rip_json["tracks"][0]["peakSample"].as_u64().unwrap() > 0);
+    let rel_flac = rip_json["tracks"][0]["artifacts"][0]["relativePath"]
+        .as_str()
+        .unwrap();
+    let flac_track1 = flac_dir.join(rel_flac);
+    assert!(flac_track1.exists());
+    let analyze_out = Command::new(rcr_bin())
+        .args(["analyze", flac_track1.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(analyze_out.status.code(), Some(0));
+    let ajson: serde_json::Value = serde_json::from_slice(&analyze_out.stdout).unwrap();
+    assert_eq!(ajson["totalFrames"], 264_600);
+    assert!(ajson["peakSample"].as_u64().unwrap() > 0);
+    assert!(
+        ajson["notice"]
+            .as_str()
+            .unwrap()
+            .contains("Listening advice only")
+    );
+
     // 2. Offline barcode lookup makes zero network calls and returns exit 0
     let bc_out = Command::new(rcr_bin())
         .args([

@@ -425,3 +425,47 @@ fn desktop_first_run_roots_scale_screen_cycle_and_cache_clear_keep_audio_and_his
     assert!(ctrl.commit_inline_edit());
     assert!(ctrl.metadata.as_ref().unwrap().cover_art.is_some());
 }
+
+#[test]
+fn desktop_ui_interaction_p95_under_100ms_under_live_event_load() {
+    let dir = tempdir().unwrap();
+    let mut ctrl =
+        DesktopController::new(Journal::open_in_memory().unwrap(), dir.path().to_path_buf());
+    ctrl.load_default_simulator();
+
+    let mut samples_us: Vec<u128> = Vec::with_capacity(500);
+    for i in 0..500u64 {
+        let start = std::time::Instant::now();
+        ctrl.apply_live_event(&rcr_core::JobEvent {
+            job_id: "perf-1".into(),
+            media_generation: 1,
+            seq: i + 1,
+            timestamp_utc: chrono::Utc::now(),
+            track: Some(TrackNumber::new(1).unwrap()),
+            kind: rcr_core::EventKind::Progress {
+                phase: rcr_core::JobPhase::Reading,
+                track_sectors_done: (i % 450) as u32,
+                track_sectors_total: 450,
+                album_sectors_done: (i % 900) as u32,
+                album_sectors_total: 900,
+                attempts: 1,
+                speed_x: Some(12.0),
+                elapsed_ms: (i + 1) * 100,
+                eta_ms: Some(4_000),
+            },
+        });
+        ctrl.move_focus_down();
+        ctrl.toggle_focused_selection();
+        ctrl.toggle_focused_expanded();
+        ctrl.move_focus_up();
+        samples_us.push(start.elapsed().as_micros());
+    }
+    samples_us.sort_unstable();
+    let p95_us = samples_us[(samples_us.len() * 95) / 100];
+    // PRD §7 Responsiveness: p95 UI interaction under load < 100 ms (100_000 us)
+    assert!(
+        p95_us < 100_000,
+        "UI interaction p95 was {} us (>= 100_000 us PRD §7 budget)",
+        p95_us
+    );
+}

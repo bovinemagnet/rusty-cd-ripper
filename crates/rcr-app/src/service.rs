@@ -492,6 +492,7 @@ impl RipService {
                         end_lba_exclusive: track.end_lba_exclusive,
                         frames: track.frames,
                         pcm_sha256: prev_run.pcm_sha256.clone(),
+                        peak_sample: None,
                         extraction: ExtractionManifest {
                             mode: req.mode,
                             result: prev_run.result.unwrap_or(ExtractionResult::SecureLocal),
@@ -597,6 +598,7 @@ impl RipService {
                     end_lba_exclusive: track.end_lba_exclusive,
                     frames: track.frames,
                     pcm_sha256: None,
+                    peak_sample: None,
                     extraction: ExtractionManifest {
                         mode: req.mode,
                         result: outcome.result,
@@ -879,6 +881,7 @@ impl RipService {
                 end_lba_exclusive: track.end_lba_exclusive,
                 frames: track.frames,
                 pcm_sha256: Some(pcm_sha256),
+                peak_sample: Some(spool.peak_sample()),
                 extraction: ExtractionManifest {
                     mode: req.mode,
                     result: outcome.result,

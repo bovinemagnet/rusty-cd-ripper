@@ -33,6 +33,7 @@ pub struct PcmSpool {
     sha256: Option<StreamingSha256>,
     ar_calc: Option<AccurateRipCalculator>,
     total_frames: u64,
+    peak_sample: u16,
     final_sha256: Option<String>,
     final_ar: Option<AccurateRipChecksums>,
 }
@@ -59,6 +60,7 @@ impl PcmSpool {
                 is_last_track,
             )),
             total_frames: 0,
+            peak_sample: 0,
             final_sha256: None,
             final_ar: None,
         })
@@ -81,6 +83,11 @@ impl PcmSpool {
         }
         if let Some(ref mut ar) = self.ar_calc {
             ar.update_pcm_bytes(bytes);
+        }
+        for &chunk in bytes.as_chunks::<BYTES_PER_FRAME>().0 {
+            let l = i16::from_le_bytes([chunk[0], chunk[1]]).unsigned_abs();
+            let r = i16::from_le_bytes([chunk[2], chunk[3]]).unsigned_abs();
+            self.peak_sample = self.peak_sample.max(l).max(r);
         }
         self.total_frames += (bytes.len() / BYTES_PER_FRAME) as u64;
         Ok(())
@@ -114,6 +121,11 @@ impl PcmSpool {
 
     pub fn total_frames(&self) -> u64 {
         self.total_frames
+    }
+
+    /// Exact unmodified digital peak sample magnitude (`0..=32768`) observed while streaming PCM (Arch §3).
+    pub fn peak_sample(&self) -> u16 {
+        self.peak_sample
     }
 
     pub fn pcm_sha256(&self) -> Option<&str> {
