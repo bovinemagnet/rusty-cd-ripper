@@ -1411,6 +1411,20 @@ impl Render for RustyCdRipperView {
                             )
                             .child(
                                 div()
+                                    .id("btn-local-cover")
+                                    .px_1()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .rounded_sm()
+                                    .child("Local")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .begin_inline_edit(InlineEditTarget::LocalCoverPath);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
                                     .id("btn-rm-cover")
                                     .px_1()
                                     .border_1()
@@ -1427,6 +1441,19 @@ impl Render for RustyCdRipperView {
                         "Archive: {}",
                         self.controller.archive_root.display()
                     )))
+                    .child(
+                        div()
+                            .id("edit-naming-template")
+                            .child(format!(
+                                "Template: {} [edit]",
+                                self.controller.naming.track_file_template
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::NamingTemplate);
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .text_color(rgb(muted))

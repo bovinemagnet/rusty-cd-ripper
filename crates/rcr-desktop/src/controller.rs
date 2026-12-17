@@ -42,6 +42,8 @@ pub enum InlineEditTarget {
     PortableRoot,
     ManualOffset,
     SearchQuery,
+    LocalCoverPath,
+    NamingTemplate,
 }
 
 /// Separate count-by-result breakdown for the Review screen (PRD §3 & §5).
@@ -320,23 +322,46 @@ impl DesktopController {
     }
 
     pub fn open_active_drive(&self) -> Result<Box<dyn Drive>, AppError> {
-        if let Some(sys) = self
+        let base: Box<dyn Drive> = if let Some(sys) = self
             .discovered_system_drives
             .iter()
             .find(|d| d.id == self.active_drive_id)
             .cloned()
         {
-            return open_system_drive(sys).map_err(AppError::Drive);
+            open_system_drive(sys).map_err(AppError::Drive)?
+        } else {
+            Box::new(SimulatedDrive::from_fixture(
+                self.active_drive_id.clone(),
+                FixtureConfig::default(),
+            ))
+        };
+
+        // FR-03: Apply persisted per-drive profile matching exact hardware/firmware/bridge key!
+        let key = base.profile().key.canonical_id();
+        if let Ok(Some(saved)) = self.service.journal().get_drive_profile(&key) {
+            return Ok(Box::new(ProfileOverrideDrive {
+                inner: base,
+                profile: saved,
+            }));
         }
-        Ok(Box::new(SimulatedDrive::from_fixture(
-            self.active_drive_id.clone(),
-            FixtureConfig::default(),
-        )))
+        Ok(base)
     }
 
     pub fn load_active_drive(&mut self) -> Result<(), AppError> {
-        let mut drv = self.open_active_drive()?;
-        self.load_drive(drv.as_mut())
+        match self
+            .open_active_drive()
+            .and_then(|mut drv| self.load_drive(drv.as_mut()))
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                self.status_banner = format!("Drive {}: {e}", self.active_drive_id);
+                if matches!(e, AppError::Drive(rcr_core::DriveError::NoMedia)) {
+                    self.active_snapshot = None;
+                    self.track_rows.clear();
+                }
+                Err(e)
+            }
+        }
     }
 
     pub fn probe_active_drive(&mut self) -> Result<(), AppError> {
@@ -692,6 +717,8 @@ impl DesktopController {
                 .map(|p| p.offset.effective_frames().to_string())
                 .unwrap_or_else(|| "0".into()),
             InlineEditTarget::SearchQuery => String::new(),
+            InlineEditTarget::LocalCoverPath => String::new(),
+            InlineEditTarget::NamingTemplate => self.naming.track_file_template.clone(),
         };
         self.active_edit = Some((target, initial));
     }
@@ -788,6 +815,22 @@ impl DesktopController {
                 let trimmed = value.trim();
                 if !trimmed.is_empty() {
                     self.pending_search_query = Some(trimmed.to_string());
+                }
+            }
+            InlineEditTarget::LocalCoverPath => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    let p = PathBuf::from(trimmed);
+                    if let Err(e) = self.load_local_cover_art(&p) {
+                        self.status_banner = format!("Cover art ignored (audio unaffected): {e}");
+                    }
+                }
+            }
+            InlineEditTarget::NamingTemplate => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.naming.track_file_template = trimmed.to_string();
+                    self.status_banner = format!("Updated track naming template: {trimmed}");
                 }
             }
         }
@@ -1276,5 +1319,31 @@ pub fn summarize_manifest_prioritizing_problems(manifest: &RipManifestV1) -> Str
         )
     } else {
         format!("{saved_ok} track(s) completed with capability limitations — review report.")
+    }
+}
+
+struct ProfileOverrideDrive {
+    inner: Box<dyn Drive>,
+    profile: DriveProfile,
+}
+
+impl Drive for ProfileOverrideDrive {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn profile(&self) -> DriveProfile {
+        self.profile.clone()
+    }
+    fn inspect(&mut self) -> Result<DiscSnapshot, rcr_core::DriveError> {
+        self.inner.inspect()
+    }
+    fn read_once(
+        &mut self,
+        req: rcr_core::ReadRequest,
+    ) -> Result<rcr_core::Observation, rcr_core::DriveError> {
+        self.inner.read_once(req)
+    }
+    fn eject(&mut self) -> Result<(), rcr_core::DriveError> {
+        self.inner.eject()
     }
 }

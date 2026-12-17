@@ -392,4 +392,36 @@ fn desktop_first_run_roots_scale_screen_cycle_and_cache_clear_keep_audio_and_his
         persisted.offset.source(),
         rcr_core::OffsetSource::ManualDeclaration
     );
+
+    // open_active_drive() applies the persisted drive profile for GUI rips (FR-03)!
+    ctrl.active_drive_id = "sim:golden".into();
+    let opened = ctrl.open_active_drive().unwrap();
+    assert_eq!(opened.profile().offset.effective_frames(), 6);
+    assert_eq!(
+        opened.profile().offset.source(),
+        rcr_core::OffsetSource::ManualDeclaration
+    );
+
+    // Inline NamingTemplate updates live output preview (FR-13)
+    ctrl.begin_inline_edit(rcr_desktop::InlineEditTarget::NamingTemplate);
+    ctrl.active_edit = Some((
+        rcr_desktop::InlineEditTarget::NamingTemplate,
+        "Track_{track:02}_{title}".into(),
+    ));
+    assert!(ctrl.commit_inline_edit());
+    assert!(
+        ctrl.output_preview_paths()[0].contains("Track_01_"),
+        "preview was: {:?}",
+        ctrl.output_preview_paths()
+    );
+
+    // Inline LocalCoverPath loads valid PNG cleanly (FR-12)
+    let cover_png = dir.path().join("local_cover.png");
+    image::RgbImage::from_pixel(4, 4, image::Rgb([1, 2, 3]))
+        .save(&cover_png)
+        .unwrap();
+    ctrl.begin_inline_edit(rcr_desktop::InlineEditTarget::LocalCoverPath);
+    ctrl.push_edit_text(&cover_png.display().to_string());
+    assert!(ctrl.commit_inline_edit());
+    assert!(ctrl.metadata.as_ref().unwrap().cover_art.is_some());
 }
