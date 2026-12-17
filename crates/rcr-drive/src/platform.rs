@@ -171,7 +171,13 @@ pub fn open_system_drive(info: DiscoveredDrive) -> Result<Box<dyn Drive>, DriveE
     {
         Ok(Box::new(crate::linux::sg_io::LinuxSgIoDrive::open(info)?))
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(target_os = "windows")]
+    {
+        Ok(Box::new(crate::windows::win32::Win32OpticalDrive::open(
+            info,
+        )?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
         Ok(Box::new(UnqualifiedSystemDrive { info }))
     }
@@ -179,7 +185,7 @@ pub fn open_system_drive(info: DiscoveredDrive) -> Result<Box<dyn Drive>, DriveE
 
 #[cfg(target_os = "windows")]
 fn discover_windows_drives() -> Vec<DiscoveredDrive> {
-    Vec::new()
+    crate::windows::win32::discover_windows_optical_drives()
 }
 
 pub fn unqualified_physical_profile(

@@ -283,4 +283,19 @@ mod tests {
             Err(NamingError::DuplicateDestination(_))
         ));
     }
+
+    proptest::proptest! {
+        #[test]
+        fn sanitize_component_always_produces_safe_non_empty_name(raw in ".*") {
+            let s = sanitize_path_component(&raw);
+            proptest::prop_assert!(!s.is_empty());
+            proptest::prop_assert_ne!(s.as_str(), ".");
+            proptest::prop_assert_ne!(s.as_str(), "..");
+            proptest::prop_assert!(!s.chars().any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0')));
+            proptest::prop_assert!(!s.ends_with('.'));
+            proptest::prop_assert!(!s.ends_with(' '));
+            let stem = s.split('.').next().unwrap_or(&s).to_ascii_uppercase();
+            proptest::prop_assert!(!WINDOWS_RESERVED_NAMES.contains(&stem.as_str()));
+        }
+    }
 }

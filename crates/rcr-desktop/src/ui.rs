@@ -2,6 +2,9 @@ use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMod
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px, rgb};
 use rcr_app::{Journal, RipService};
 use rcr_core::{ExtractionMode, JobEvent};
+use rcr_providers::{
+    CoverArtClient, DEFAULT_CAA_BASE_URL, DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError,
+};
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -88,8 +91,167 @@ impl RustyCdRipperView {
             "r" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
                 self.start_background_rip(cx);
             }
+            "l" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
+                self.start_background_lookup(cx);
+            }
             _ => {}
         }
+    }
+
+    fn start_background_lookup(&mut self, cx: &mut Context<Self>) {
+        if self.controller.offline_mode {
+            self.controller.status_banner =
+                "Offline mode active — zero network connections made (enable Online in Setup to look up MusicBrainz)"
+                    .into();
+            cx.notify();
+            return;
+        }
+        let Some(layout) = self
+            .controller
+            .active_snapshot
+            .as_ref()
+            .map(|s| s.layout.clone())
+        else {
+            self.controller.status_banner = "No disc loaded for metadata lookup".into();
+            cx.notify();
+            return;
+        };
+
+        self.controller.status_banner =
+            "Querying MusicBrainz (serial 1 req/s rate limit)...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let rt = tokio::runtime::Runtime::new()
+                        .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false)?;
+                    rt.block_on(client.lookup_disc(&layout, None))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(outcome) => {
+                        let count = outcome.candidates.len();
+                        view.controller.release_candidates = outcome.candidates;
+                        if count == 0 {
+                            view.controller.status_banner =
+                                "MusicBrainz returned no matching releases — edit fields manually"
+                                    .into();
+                        } else if count == 1 {
+                            view.controller.select_release_candidate(0);
+                        } else {
+                            // FR-10: Never silently pick between ambiguous releases!
+                            view.controller.status_banner = format!(
+                                "Found {count} matching releases — select the exact pressing in the sidebar"
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        view.controller.status_banner =
+                            format!("MusicBrainz lookup unavailable (manual editing remains usable): {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_cover_fetch(&mut self, cx: &mut Context<Self>) {
+        if self.controller.offline_mode {
+            self.controller.status_banner =
+                "Offline mode active — cover art download suppressed".into();
+            cx.notify();
+            return;
+        }
+        let Some(mbid) = self
+            .controller
+            .metadata
+            .as_ref()
+            .and_then(|m| m.release_mbid.clone())
+        else {
+            self.controller.status_banner =
+                "Select a MusicBrainz release first to fetch Cover Art Archive artwork".into();
+            cx.notify();
+            return;
+        };
+
+        self.controller.status_banner = format!("Fetching front cover for release {mbid}...");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let rt = tokio::runtime::Runtime::new()
+                        .map_err(|e| rcr_providers::CoverArtError::Network(e.to_string()))?;
+                    let client = CoverArtClient::new(DEFAULT_CAA_BASE_URL, false, false)?;
+                    rt.block_on(client.fetch_front_cover(&mbid))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(cover) => {
+                        if let Some(ref mut meta) = view.controller.metadata {
+                            view.controller.undo_stack.push(meta.clone());
+                            view.controller.status_banner = format!(
+                                "Front cover validated ({}, {}x{})",
+                                cover.mime_type, cover.width, cover.height
+                            );
+                            meta.cover_art = Some(cover);
+                        }
+                    }
+                    Err(e) => {
+                        // FR-12: Missing or invalid artwork leaves audio and metadata completely unaffected.
+                        view.controller.status_banner =
+                            format!("Cover art unavailable (audio unaffected): {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_eject(&mut self, cx: &mut Context<Self>) {
+        // PRD §3: Prevent app-initiated ejection while reading!
+        if !self.controller.can_eject() {
+            self.controller.status_banner =
+                "Cannot eject drive while extraction is in progress".into();
+            cx.notify();
+            return;
+        }
+        let Ok(mut drive) = self.controller.open_active_drive() else {
+            return;
+        };
+        self.controller.status_banner = format!("Ejecting {}...", self.controller.active_drive_id);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { drive.eject() })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(()) => {
+                        view.controller.active_snapshot = None;
+                        view.controller.track_rows.clear();
+                        view.controller.status_banner = "Disc ejected".into();
+                    }
+                    Err(e) => {
+                        view.controller.status_banner = format!("Eject failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn start_background_rip(&mut self, cx: &mut Context<Self>) {
@@ -566,6 +728,36 @@ impl Render for RustyCdRipperView {
                     )
                     .child(
                         div()
+                            .id("btn-eject")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(if self.controller.can_eject() {
+                                "Eject"
+                            } else {
+                                "Eject (Locked)"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_background_eject(cx);
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-lookup")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Lookup")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_background_lookup(cx);
+                            })),
+                    )
+                    .child(
+                        div()
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -794,7 +986,38 @@ impl Render for RustyCdRipperView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().text_color(rgb(muted)).child(cover_label))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().text_color(rgb(muted)).child(cover_label))
+                            .child(
+                                div()
+                                    .id("btn-fetch-cover")
+                                    .px_1()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .rounded_sm()
+                                    .child("Fetch")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_background_cover_fetch(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-rm-cover")
+                                    .px_1()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .rounded_sm()
+                                    .child("Clear")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.remove_cover_art();
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
                     .child(div().text_color(rgb(muted)).child(format!(
                         "Archive: {}",
                         self.controller.archive_root.display()
@@ -852,6 +1075,44 @@ impl Render for RustyCdRipperView {
                             .text_color(rgb(0xFFFFFF))
                             .child(banner),
                     );
+                }
+
+                // FR-10: Release candidate picker when multiple pressings match (never silently chooses!)
+                if !self.controller.release_candidates.is_empty() {
+                    let mut picker = div()
+                        .p_2()
+                        .border_1()
+                        .border_color(rgb(border))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(format!(
+                            "Matching Releases ({}) — choose pressing:",
+                            self.controller.release_candidates.len()
+                        ));
+                    for (ci, cand) in self.controller.release_candidates.iter().enumerate() {
+                        let label = format!(
+                            "[{}] {} ({}, {}, cat={})",
+                            ci + 1,
+                            cand.title,
+                            cand.country.as_deref().unwrap_or("?"),
+                            cand.date.as_deref().unwrap_or("?"),
+                            cand.catalog_number.as_deref().unwrap_or("n/a")
+                        );
+                        picker = picker.child(
+                            div()
+                                .id(("release-cand", ci))
+                                .px_1()
+                                .border_1()
+                                .border_color(rgb(border))
+                                .child(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.controller.select_release_candidate(ci);
+                                    cx.notify();
+                                })),
+                        );
+                    }
+                    sidebar = sidebar.child(picker);
                 }
 
                 // Central track table with SEPARATE Extraction, Reference, and File Check columns (PRD §5)

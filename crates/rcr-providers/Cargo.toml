@@ -21,6 +21,7 @@ thiserror.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rcr-drive.workspace = true
 tempfile.workspace = true
 

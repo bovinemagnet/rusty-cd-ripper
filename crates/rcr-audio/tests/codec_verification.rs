@@ -324,3 +324,10 @@ fn streaming_long_track_encodes_and_verifies_in_bounded_chunks_and_80min_byte_ma
     assert_eq!(ver.decoded_pcm_sha256, expected_pcm_sha);
     assert_eq!(ver.decoded_frames, total_frames);
 }
+
+proptest::proptest! {
+    #[test]
+    fn cue_parser_never_panics_on_arbitrary_input(text in ".*") {
+        let _ = parse_and_validate_cue(&text, None);
+    }
+}

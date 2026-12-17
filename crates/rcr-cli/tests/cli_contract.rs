@@ -247,6 +247,78 @@ fn cli_probe_calibrate_lookup_offline_and_history() {
     assert_eq!(hist_json.as_array().unwrap().len(), 1);
 }
 
+#[test]
+fn cli_rip_with_metadata_and_valid_or_invalid_cover_art_follows_fr12() {
+    let dir = tempdir().unwrap();
+
+    // 1. Valid PNG cover + album/artist/date -> named directory + cover.png + verified FLAC!
+    let cover_ok = dir.path().join("front.png");
+    image::RgbImage::from_pixel(4, 4, image::Rgb([20, 40, 60]))
+        .save(&cover_ok)
+        .unwrap();
+    let archive1 = dir.path().join("archive1");
+    let out1 = Command::new(rcr_bin())
+        .args([
+            "rip",
+            "--drive",
+            "sim:golden",
+            "--mode",
+            "secure",
+            "--format",
+            "flac",
+            "--output",
+            archive1.to_str().unwrap(),
+            "--album",
+            "Cosmic Sessions",
+            "--artist",
+            "Test Band",
+            "--date",
+            "1989",
+            "--cover",
+            cover_ok.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(0));
+    let album_dir = archive1.join("Test Band/1989 - Cosmic Sessions");
+    assert!(album_dir.join("cover.png").exists());
+    assert!(album_dir.join("album.cue").exists());
+    assert!(album_dir.join("album.rip.json").exists());
+
+    // 2. Invalid cover image -> audio rip STILL succeeds cleanly with zero corruption (FR-12)!
+    let cover_bad = dir.path().join("corrupt.jpg");
+    std::fs::write(&cover_bad, b"not-a-valid-image").unwrap();
+    let archive2 = dir.path().join("archive2");
+    let out2 = Command::new(rcr_bin())
+        .args([
+            "rip",
+            "--drive",
+            "sim:golden",
+            "--mode",
+            "secure",
+            "--format",
+            "flac",
+            "--output",
+            archive2.to_str().unwrap(),
+            "--album",
+            "No Cover Album",
+            "--artist",
+            "Test Band",
+            "--cover",
+            cover_bad.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out2.status.code(), Some(0));
+    let m2: RipManifestV1 = serde_json::from_slice(&out2.stdout).unwrap();
+    assert!(m2.complete_lossless_archive);
+    assert!(!archive2.join("Test Band/No Cover Album/cover.jpg").exists());
+}
+
 fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {

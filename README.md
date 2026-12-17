@@ -32,4 +32,4 @@ cargo run -p rcr-cli -- rip --drive sim:golden --mode secure --format flac --out
 cargo run -p rcr-cli -- verify ./Archive/.../album.rip.json --offline --json
 ```
 
-See [PRD](docs/prd/Rusty-CD-Ripper-PRD.md), [Architecture](docs/prd/Rusty-CD-Ripper-Architecture.md), [Dependency Register](docs/DEPENDENCY_REGISTER.md), [Hardware Qualification](docs/HARDWARE_QUALIFICATION.md), and [Troubleshooting](docs/TROUBLESHOOTING.md).
+See [PRD](docs/prd/Rusty-CD-Ripper-PRD.md), [Architecture](docs/prd/Rusty-CD-Ripper-Architecture.md), [Dependency Register](docs/DEPENDENCY_REGISTER.md), [Third-Party Notices](docs/THIRD_PARTY_NOTICES.md), [Hardware Qualification](docs/HARDWARE_QUALIFICATION.md), [Troubleshooting](docs/TROUBLESHOOTING.md), and [`scripts/release-check.sh`](scripts/release-check.sh).

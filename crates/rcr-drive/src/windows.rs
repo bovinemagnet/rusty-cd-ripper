@@ -133,6 +133,291 @@ pub fn parse_windows_cdrom_toc(buf: &[u8]) -> Result<RawToc, DriveError> {
     })
 }
 
+#[cfg(target_os = "windows")]
+pub mod win32 {
+    use super::*;
+    use crate::platform::{DiscoveredDrive, unqualified_physical_profile};
+    use rcr_core::{
+        BYTES_PER_SECTOR, C2Availability, DiscLayout, DiscSnapshot, Drive, DriveProfile,
+        GuardAvailability, IoProvenance, Observation, ObservationStatus, ReadRequest, Transport,
+    };
+    use std::ffi::c_void;
+    use std::time::Instant;
+
+    type Handle = *mut c_void;
+    const INVALID_HANDLE_VALUE: Handle = -1isize as Handle;
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const OPEN_EXISTING: u32 = 3;
+    const DRIVE_CDROM: u32 = 5;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: Handle,
+        ) -> Handle;
+        fn DeviceIoControl(
+            h_device: Handle,
+            dw_io_control_code: u32,
+            lp_in_buffer: *const c_void,
+            n_in_buffer_size: u32,
+            lp_out_buffer: *mut c_void,
+            n_out_buffer_size: u32,
+            lp_bytes_returned: *mut u32,
+            lp_overlapped: *mut c_void,
+        ) -> i32;
+        fn CloseHandle(h_object: Handle) -> i32;
+        fn GetLastError() -> u32;
+    }
+
+    pub fn discover_windows_optical_drives() -> Vec<DiscoveredDrive> {
+        let mut out = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root: Vec<u16> = vec![letter as u16, b':' as u16, b'\\' as u16, 0];
+            // SAFETY: `root` is a valid NUL-terminated UTF-16 Windows root path.
+            let dtype = unsafe { GetDriveTypeW(root.as_ptr()) };
+            if dtype == DRIVE_CDROM {
+                let ch = letter as char;
+                let dev_path = format!(r"\\.\{ch}:");
+                let mut profile = unqualified_physical_profile(
+                    "Windows".into(),
+                    format!("Optical-{ch}"),
+                    "unknown".into(),
+                    Transport::Unknown,
+                );
+                profile.caps.max_sectors_per_read = 16;
+                out.push(DiscoveredDrive {
+                    id: format!("windows:{ch}"),
+                    device_path: dev_path,
+                    platform: "windows".into(),
+                    profile,
+                    hardware_qualified: false,
+                    notes: "Windows IOCTL_CDROM_RAW_READ optical device; starts unqualified until hardware-tested".into(),
+                });
+            }
+        }
+        out
+    }
+
+    pub struct Win32OpticalDrive {
+        id: String,
+        device_path: String,
+        profile: DriveProfile,
+        handle: Handle,
+        media_generation: u64,
+        last_toc_fp: Option<String>,
+    }
+
+    // SAFETY: Win32 file handle is owned exclusively by one blocking drive thread (ADR-01).
+    unsafe impl Send for Win32OpticalDrive {}
+
+    impl Drop for Win32OpticalDrive {
+        fn drop(&mut self) {
+            if self.handle != INVALID_HANDLE_VALUE && !self.handle.is_null() {
+                // SAFETY: Handle opened by `CreateFileW` and owned exclusively by `self`.
+                unsafe {
+                    CloseHandle(self.handle);
+                }
+            }
+        }
+    }
+
+    impl Win32OpticalDrive {
+        pub fn open(info: DiscoveredDrive) -> Result<Self, DriveError> {
+            let mut wide: Vec<u16> = info.device_path.encode_utf16().collect();
+            wide.push(0);
+            // SAFETY: `wide` is a valid NUL-terminated UTF-16 device path (`\\.\D:`).
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null_mut(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+                // SAFETY: Reading thread-local Win32 error code immediately after failed call.
+                let err = unsafe { GetLastError() };
+                return match err {
+                    5 => Err(DriveError::PermissionDenied(format!(
+                        "access denied opening {} (Win32 error {err})",
+                        info.device_path
+                    ))),
+                    2 | 21 => Err(DriveError::NoMedia),
+                    _ => Err(DriveError::Fatal(format!(
+                        "CreateFileW({}) failed with Win32 error {err}",
+                        info.device_path
+                    ))),
+                };
+            }
+            Ok(Self {
+                id: info.id,
+                device_path: info.device_path,
+                profile: info.profile,
+                handle,
+                media_generation: 1,
+                last_toc_fp: None,
+            })
+        }
+    }
+
+    impl Drive for Win32OpticalDrive {
+        fn id(&self) -> &str {
+            &self.id
+        }
+
+        fn profile(&self) -> DriveProfile {
+            self.profile.clone()
+        }
+
+        fn inspect(&mut self) -> Result<DiscSnapshot, DriveError> {
+            let mut buf = vec![0u8; 804];
+            let mut returned: u32 = 0;
+            // SAFETY: Valid `DeviceIoControl` call for `IOCTL_CDROM_READ_TOC` with output buffer.
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_CDROM_READ_TOC,
+                    std::ptr::null(),
+                    0,
+                    buf.as_mut_ptr() as *mut c_void,
+                    buf.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return match err {
+                    21 | 1112 => Err(DriveError::NoMedia),
+                    5 => Err(DriveError::PermissionDenied(format!("Win32 error {err}"))),
+                    _ => Err(DriveError::Fatal(format!(
+                        "IOCTL_CDROM_READ_TOC failed (Win32 error {err})"
+                    ))),
+                };
+            }
+            let raw_toc = parse_windows_cdrom_toc(&buf[..returned as usize])?;
+            let layout = DiscLayout::from_raw_toc(raw_toc.clone())
+                .map_err(|e| DriveError::Unsupported(format!("invalid disc layout: {e}")))?;
+            if let Some(ref prev) = self.last_toc_fp
+                && prev != &layout.toc_fingerprint
+            {
+                self.media_generation += 1;
+            }
+            self.last_toc_fp = Some(layout.toc_fingerprint.clone());
+            Ok(DiscSnapshot {
+                media_generation: self.media_generation,
+                raw_toc,
+                layout,
+                guards: GuardAvailability::default(),
+            })
+        }
+
+        fn read_once(&mut self, req: ReadRequest) -> Result<Observation, DriveError> {
+            if req.expected_generation != self.media_generation {
+                return Err(DriveError::MediaChanged {
+                    expected: req.expected_generation,
+                    actual: self.media_generation,
+                });
+            }
+            let started = Instant::now();
+            let raw_info = WinRawReadInfo::for_cdda(req.start_lba, req.sector_count)?;
+            let expected = (req.sector_count as usize) * BYTES_PER_SECTOR;
+            let mut out = vec![0u8; expected];
+            let mut returned: u32 = 0;
+            // SAFETY: `raw_info` matches `RAW_READ_INFO` and `out` is sized for `sector_count * 2352` bytes.
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_CDROM_RAW_READ,
+                    (&raw_info as *const WinRawReadInfo) as *const c_void,
+                    std::mem::size_of::<WinRawReadInfo>() as u32,
+                    out.as_mut_ptr() as *mut c_void,
+                    out.len() as u32,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return match err {
+                    21 | 1112 => Err(DriveError::NoMedia),
+                    1110 => Err(DriveError::MediaChanged {
+                        expected: req.expected_generation,
+                        actual: self.media_generation + 1,
+                    }),
+                    23 | 1117 => Err(DriveError::Uncorrectable {
+                        lba: req.start_lba.0,
+                        detail: format!("Win32 CRC/I/O error {err}"),
+                    }),
+                    _ => Err(DriveError::Fatal(format!(
+                        "IOCTL_CDROM_RAW_READ failed (Win32 error {err})"
+                    ))),
+                };
+            }
+            if returned as usize != expected {
+                return Err(DriveError::ShortTransfer {
+                    expected,
+                    actual: returned as usize,
+                });
+            }
+            Ok(Observation {
+                request_id: req.request_id,
+                media_generation: self.media_generation,
+                actual_start_lba: req.start_lba,
+                sector_count: req.sector_count,
+                data: out,
+                status: ObservationStatus::Ok,
+                c2_availability: C2Availability::Unavailable,
+                c2_sector_alerts: Vec::new(),
+                provenance: IoProvenance {
+                    backend_name: format!("windows-cdrom-raw-read:{}", self.device_path),
+                    hidden_retries_possible: false,
+                    served_from_cache_suspected: false,
+                },
+                elapsed_ms,
+            })
+        }
+
+        fn eject(&mut self) -> Result<(), DriveError> {
+            let mut returned: u32 = 0;
+            // SAFETY: Valid `IOCTL_STORAGE_EJECT_MEDIA` call on owned optical handle.
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_STORAGE_EJECT_MEDIA,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null_mut(),
+                    0,
+                    &mut returned,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = unsafe { GetLastError() };
+                return Err(DriveError::Fatal(format!(
+                    "IOCTL_STORAGE_EJECT_MEDIA failed (Win32 error {err})"
+                )));
+            }
+            self.media_generation += 1;
+            Ok(())
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4545,6 +4545,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "image",
  "rcr-app",
  "rcr-audio",
  "rcr-core",
@@ -4586,6 +4587,7 @@ dependencies = [
  "rcr-providers",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]
@@ -4607,6 +4609,7 @@ dependencies = [
  "chrono",
  "image",
  "imagesize",
+ "proptest",
  "rcr-core",
  "rcr-drive",
  "reqwest",

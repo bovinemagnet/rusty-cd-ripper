@@ -474,3 +474,15 @@ async fn mock_http_musicbrainz_404_fuzzy_fallback_and_503_retry_never_caches_503
         CacheLookup::Fresh(CachedEntryKind::Hit(_))
     ));
 }
+
+proptest::proptest! {
+    #[test]
+    fn accuraterip_and_musicbrainz_parsers_never_panic_on_fuzz_inputs(
+        bin in proptest::collection::vec(proptest::prelude::any::<u8>(), 0..512),
+        text in ".*"
+    ) {
+        let _ = parse_accuraterip_response(&bin);
+        let layout = golden_two_track_layout();
+        let _ = parse_discid_response(&text, &layout, true);
+    }
+}

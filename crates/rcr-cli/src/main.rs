@@ -3,14 +3,18 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rcr_app::{AppError, Journal, RipRequest, RipService};
 use rcr_audio::{AudioCodec, Mp3Preset};
 use rcr_core::{
-    AccurateRipStatus, Drive, DriveError, ExtractionMode, ExtractionResult, OffsetCorrection,
-    OffsetSource, RipManifestV1, TrackNumber, musicbrainz_disc_id, render_text_report,
+    AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
+    OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, musicbrainz_disc_id,
+    render_text_report,
 };
 use rcr_drive::{
     ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
     run_readonly_drive_probe,
 };
-use rcr_providers::{DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError, ProviderCache};
+use rcr_providers::{
+    DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError, ProviderCache,
+    validate_cover_art_bytes,
+};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -93,6 +97,48 @@ impl From<OffsetSourceArg> for OffsetSource {
     }
 }
 
+#[derive(Debug, clap::Args)]
+struct RipArgs {
+    #[arg(long)]
+    drive: String,
+    #[arg(long)]
+    fixture: Option<PathBuf>,
+    #[arg(long, value_enum, default_value = "secure")]
+    mode: ModeArg,
+    #[arg(long, value_enum, default_value = "flac")]
+    format: FormatArg,
+    #[arg(long, value_enum)]
+    mp3: Option<Mp3PresetArg>,
+    #[arg(long)]
+    output: PathBuf,
+    #[arg(long)]
+    portable_output: Option<PathBuf>,
+    #[arg(long, value_delimiter = ',')]
+    tracks: Option<Vec<u8>>,
+    #[arg(long)]
+    db: Option<PathBuf>,
+    #[arg(long)]
+    cache_db: Option<PathBuf>,
+    #[arg(long)]
+    resume: Option<String>,
+    #[arg(long)]
+    release_mbid: Option<String>,
+    #[arg(long)]
+    album: Option<String>,
+    #[arg(long)]
+    artist: Option<String>,
+    #[arg(long)]
+    date: Option<String>,
+    #[arg(long)]
+    cover: Option<PathBuf>,
+    #[arg(long)]
+    offline: bool,
+    #[arg(long)]
+    json: bool,
+    #[arg(long)]
+    events: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Enumerate available optical drives (plus built-in simulator target).
@@ -173,34 +219,7 @@ enum Commands {
         events: bool,
     },
     /// Rip an audio CD to verified lossless archive (and optional portable MP3).
-    Rip {
-        #[arg(long)]
-        drive: String,
-        #[arg(long)]
-        fixture: Option<PathBuf>,
-        #[arg(long, value_enum, default_value = "secure")]
-        mode: ModeArg,
-        #[arg(long, value_enum, default_value = "flac")]
-        format: FormatArg,
-        #[arg(long, value_enum)]
-        mp3: Option<Mp3PresetArg>,
-        #[arg(long)]
-        output: PathBuf,
-        #[arg(long)]
-        portable_output: Option<PathBuf>,
-        #[arg(long, value_delimiter = ',')]
-        tracks: Option<Vec<u8>>,
-        #[arg(long)]
-        db: Option<PathBuf>,
-        #[arg(long)]
-        resume: Option<String>,
-        #[arg(long)]
-        offline: bool,
-        #[arg(long)]
-        json: bool,
-        #[arg(long)]
-        events: bool,
-    },
+    Rip(Box<RipArgs>),
     /// Verify archived lossless files offline against an album.rip.json manifest.
     Verify {
         manifest: PathBuf,
@@ -601,21 +620,28 @@ fn run(cli: Cli) -> u8 {
             execute_rip(&mut drv, &req, None, json, events)
         }
 
-        Commands::Rip {
-            drive,
-            fixture,
-            mode,
-            format,
-            mp3,
-            output,
-            portable_output,
-            tracks,
-            db,
-            resume,
-            offline,
-            json,
-            events,
-        } => {
+        Commands::Rip(args) => {
+            let RipArgs {
+                drive,
+                fixture,
+                mode,
+                format,
+                mp3,
+                output,
+                portable_output,
+                tracks,
+                db,
+                cache_db,
+                resume,
+                release_mbid,
+                album,
+                artist,
+                date,
+                cover,
+                offline,
+                json,
+                events,
+            } = *args;
             let drv = match open_drive(&drive, fixture.as_ref()) {
                 Ok(d) => d,
                 Err((code, msg)) => {
@@ -639,16 +665,88 @@ fn run(cli: Cli) -> u8 {
                 }
                 None => None,
             };
+
+            // Load persisted per-drive calibration profile matching exact hardware/firmware/bridge key (FR-03)
+            let mut active_drive = apply_saved_profile_if_present(drv, db.as_deref());
+
+            // Resolve optional metadata overrides / release-mbid / cover art (FR-10..FR-12)
+            let mut meta_opt: Option<AlbumMetadata> = None;
+            let has_meta_opts = release_mbid.is_some()
+                || album.is_some()
+                || artist.is_some()
+                || date.is_some()
+                || cover.is_some();
+            if has_meta_opts && let Ok(snap) = active_drive.inspect() {
+                let disc_id = musicbrainz_disc_id(&snap.layout).unwrap_or_default();
+                let all_tracks: Vec<TrackNumber> =
+                    snap.layout.audio_tracks.iter().map(|t| t.number).collect();
+                let mut meta = AlbumMetadata::fallback(&disc_id, &all_tracks);
+
+                if let Some(ref target_mbid) = release_mbid {
+                    let cache = cache_db.as_ref().and_then(|p| ProviderCache::open(p).ok());
+                    if let Ok(client) = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, offline) {
+                        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                        if let Ok(outcome) =
+                            rt.block_on(client.lookup_disc(&snap.layout, cache.as_ref()))
+                            && let Some(found) = outcome
+                                .candidates
+                                .iter()
+                                .find(|c| c.release_mbid == *target_mbid)
+                        {
+                            meta.apply_candidate_preserving_locks(&found.metadata);
+                        }
+                    }
+                }
+
+                if let Some(ref a) = album {
+                    meta.album.set_manual(a);
+                }
+                if let Some(ref ar) = artist {
+                    meta.album_artist.set_manual(ar);
+                    for t in &mut meta.tracks {
+                        if !t.artist.locked {
+                            t.artist.set_manual(ar);
+                        }
+                    }
+                }
+                if let Some(ref d) = date {
+                    meta.release_date.set_manual(d);
+                }
+                if let Some(ref cover_path) = cover {
+                    // FR-12: Missing or invalid cover leaves audio unaffected!
+                    match std::fs::read(cover_path)
+                        .map_err(|e| e.to_string())
+                        .and_then(|bytes| {
+                            validate_cover_art_bytes(
+                                &bytes,
+                                format!(
+                                    "local:{}",
+                                    cover_path
+                                        .file_name()
+                                        .and_then(|s| s.to_str())
+                                        .unwrap_or("cover")
+                                ),
+                            )
+                            .map_err(|e| e.to_string())
+                        }) {
+                        Ok(valid_cover) => meta.cover_art = Some(valid_cover),
+                        Err(e) => {
+                            eprintln!("warning: ignoring invalid cover art ({e}); audio unaffected")
+                        }
+                    }
+                }
+                meta_opt = Some(meta);
+            }
+
             let mut req = RipRequest::default_secure_flac(output);
             req.mode = mode.into();
             req.targets = build_targets(format, mp3.map(Into::into));
             req.portable_root = portable_output;
             req.selected_tracks = selected_tracks;
+            req.metadata = meta_opt;
             req.resume_job_id = resume;
             req.offline = offline;
 
-            // Load persisted per-drive calibration profile matching exact hardware/firmware/bridge key (FR-03)
-            let mut active_drive = apply_saved_profile_if_present(drv, db.as_deref());
             execute_rip(active_drive.as_mut(), &req, db.as_deref(), json, events)
         }
 
