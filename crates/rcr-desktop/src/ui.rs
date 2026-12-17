@@ -281,6 +281,7 @@ impl RustyCdRipperView {
 
         let req = self.controller.build_rip_request(false);
         let ctrl = self.controller.control.clone();
+        let journal_path = self.controller.journal_path.clone();
         let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
         cx.notify();
 
@@ -291,7 +292,10 @@ impl RustyCdRipperView {
             cx.background_executor()
                 .spawn(async move {
                     let res = (|| {
-                        let journal = Journal::open_in_memory()?;
+                        let journal = match journal_path.as_deref() {
+                            Some(path) => Journal::open(path)?,
+                            None => Journal::open_in_memory()?,
+                        };
                         let svc = RipService::new(journal);
                         let mut cb = |ev: &JobEvent| {
                             let _ = ev_tx.send(ev.clone());
@@ -368,7 +372,10 @@ impl RustyCdRipperView {
         };
 
         let mut panel = div()
+            .id("scroll-first-run")
             .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .p_6()
             .flex()
             .flex_col()
@@ -490,7 +497,10 @@ impl RustyCdRipperView {
     ) -> impl IntoElement {
         let affected = self.controller.affected_tracks_for_retry();
         let mut panel = div()
+            .id("scroll-review")
             .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
             .p_6()
             .flex()
             .flex_col()
@@ -671,27 +681,36 @@ impl RustyCdRipperView {
         muted: u32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let mut panel = div().flex_1().p_6().flex().flex_col().gap_3().child(
-            div()
-                .flex()
-                .justify_between()
-                .items_center()
-                .child(div().text_xl().child("Session History"))
-                .child(
-                    div()
-                        .id("btn-clear-history")
-                        .px_3()
-                        .py_1()
-                        .rounded_md()
-                        .border_1()
-                        .border_color(rgb(border))
-                        .child("Clear History (Keep Audio)")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let _ = this.controller.clear_history_keep_audio();
-                            cx.notify();
-                        })),
-                ),
-        );
+        let mut panel = div()
+            .id("scroll-history")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_center()
+                    .child(div().text_xl().child("Session History"))
+                    .child(
+                        div()
+                            .id("btn-clear-history")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Clear History (Keep Audio)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let _ = this.controller.clear_history_keep_audio();
+                                cx.notify();
+                            })),
+                    ),
+            );
 
         if self.controller.history.is_empty() {
             panel = panel.child(
@@ -965,14 +984,17 @@ impl Render for RustyCdRipperView {
         let body = match self.controller.screen {
             AppScreen::FirstRun => div()
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .child(self.render_first_run(surface, border, accent, muted, cx)),
             AppScreen::Review => div()
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .child(self.render_review(surface, border, accent, muted, cx)),
             AppScreen::History => div()
                 .flex_1()
+                .min_h_0()
                 .flex()
                 .child(self.render_history(surface, border, muted, cx)),
             AppScreen::Workspace => {
@@ -1014,7 +1036,10 @@ impl Render for RustyCdRipperView {
                     .unwrap_or_else(|| "(no tracks selected)".into());
 
                 let mut sidebar = div()
-                    .w(px(280.0))
+                    .id("scroll-sidebar")
+                    .w(px(290.0))
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .p_3()
                     .bg(rgb(surface))
                     .border_r_1()
@@ -1217,7 +1242,16 @@ impl Render for RustyCdRipperView {
                 }
 
                 // Central track table with SEPARATE Extraction, Reference, and File Check columns (PRD §5)
-                let mut table = div().flex_1().p_3().flex().flex_col().gap_2().child(
+                let mut table = div()
+                    .id("scroll-tracks")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
                     div()
                         .flex()
                         .justify_between()
@@ -1329,7 +1363,7 @@ impl Render for RustyCdRipperView {
                     table = table.child(row_el);
                 }
 
-                div().flex_1().flex().child(sidebar).child(table)
+                div().flex_1().min_h_0().flex().child(sidebar).child(table)
             }
         };
 

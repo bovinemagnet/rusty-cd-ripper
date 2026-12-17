@@ -9,6 +9,7 @@ members = [
     "crates/rcr-cli",
     "crates/rcr-desktop",
 ]
+default-members = ["crates/rcr-desktop"]
 
 [workspace.package]
 version = "0.1.0"

@@ -1,19 +1,28 @@
-use gpui::{App, Bounds, WindowBounds, WindowOptions, prelude::*, px, size};
+use gpui::{
+    App, Bounds, Focusable, TitlebarOptions, WindowBounds, WindowOptions, prelude::*, px, size,
+};
 use gpui_platform::application;
 use rcr_app::Journal;
 use rcr_desktop::{DesktopController, RustyCdRipperView};
 
 fn main() {
     application().run(|cx: &mut App| {
+        cx.activate(true);
         let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
         let archive_root = std::env::current_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join("Archive");
-        let journal = default_journal_path()
+        let journal_path = default_journal_path();
+        let journal = journal_path
+            .as_deref()
             .and_then(|p| Journal::open(p).ok())
             .unwrap_or_else(|| Journal::open_in_memory().expect("initialize fallback journal"));
-        let mut controller = DesktopController::new(journal, archive_root);
+        let mut controller =
+            DesktopController::new(journal, archive_root).with_journal_path(journal_path);
         // Load first detected physical optical drive if present, otherwise built-in simulator.
+        if let Some(first_drive) = controller.available_drives.first().cloned() {
+            controller.active_drive_id = first_drive;
+        }
         if controller.load_active_drive().is_err() {
             controller.load_default_simulator();
         }
@@ -21,9 +30,17 @@ fn main() {
         cx.open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Rusty CD Ripper".into()),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
-            |_, cx| cx.new(|cx| RustyCdRipperView::new(controller, cx)),
+            |window, cx| {
+                let view = cx.new(|cx| RustyCdRipperView::new(controller, cx));
+                window.focus(&view.read(cx).focus_handle(cx), cx);
+                view
+            },
         )
         .detach();
     });

@@ -127,6 +127,7 @@ pub struct DesktopController {
     pub theme: ThemeMode,
     pub archive_root: PathBuf,
     pub portable_root: Option<PathBuf>,
+    pub journal_path: Option<PathBuf>,
     pub offline_mode: bool,
     pub network_disclosure_acknowledged: bool,
 
@@ -181,6 +182,7 @@ impl DesktopController {
             theme: ThemeMode::Dark,
             archive_root,
             portable_root: None,
+            journal_path: None,
             offline_mode: true,
             network_disclosure_acknowledged: false,
             available_drives: drives,
@@ -215,6 +217,11 @@ impl DesktopController {
             history,
             service,
         }
+    }
+
+    pub fn with_journal_path(mut self, path: Option<PathBuf>) -> Self {
+        self.journal_path = path;
+        self
     }
 
     pub fn refresh_drives(&mut self) {
@@ -272,8 +279,12 @@ impl DesktopController {
     pub fn probe_active_drive(&mut self) -> Result<(), AppError> {
         let mut drv = self.open_active_drive()?;
         let report = run_readonly_drive_probe(drv.as_mut())?;
-        self.active_profile = Some(report.updated_profile);
         self.last_probe_notes = report.limitations;
+        let _ = self
+            .service
+            .journal()
+            .upsert_drive_profile(&report.updated_profile);
+        self.active_profile = Some(report.updated_profile);
         self.status_banner = format!(
             "Read-only probe complete for {} (TOC={}, RawAudio={}, SecureQualified={})",
             report.drive_id,
@@ -589,7 +600,14 @@ impl DesktopController {
     }
 
     pub fn load_drive(&mut self, drive: &mut dyn Drive) -> Result<(), AppError> {
-        let profile = drive.profile();
+        let mut profile = drive.profile();
+        if let Ok(Some(saved)) = self
+            .service
+            .journal()
+            .get_drive_profile(&profile.key.canonical_id())
+        {
+            profile = saved;
+        }
         let snap = drive.inspect()?;
         let mb_id = musicbrainz_disc_id(&snap.layout)?;
         let nums: Vec<TrackNumber> = snap.layout.audio_tracks.iter().map(|t| t.number).collect();

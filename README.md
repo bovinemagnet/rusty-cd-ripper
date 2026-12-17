@@ -22,6 +22,12 @@ cargo test --workspace --features rcr-app/mp3 --locked
 cargo test --workspace --features rcr-app/accuraterip-online --locked
 ```
 
+## Desktop Quick Start
+
+```sh
+cargo run
+```
+
 ## CLI Quick Start (Offline Simulator)
 
 ```sh
