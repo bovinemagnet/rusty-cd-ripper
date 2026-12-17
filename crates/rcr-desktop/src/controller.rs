@@ -8,9 +8,13 @@ use rcr_core::{
     ReverificationRecord, RipManifestV1, TrackNumber, format_track_time, musicbrainz_disc_id,
     plan_album_paths,
 };
-use rcr_drive::{ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives};
+use rcr_drive::{
+    DiscoveredDrive, ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
+    open_system_drive, run_readonly_drive_probe,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppScreen {
@@ -89,9 +93,11 @@ pub struct DesktopController {
     pub network_disclosure_acknowledged: bool,
 
     pub available_drives: Vec<String>,
+    pub discovered_system_drives: Vec<DiscoveredDrive>,
     pub active_drive_id: String,
     pub active_profile: Option<DriveProfile>,
     pub active_snapshot: Option<DiscSnapshot>,
+    pub last_probe_notes: Vec<String>,
     pub mode: ExtractionMode,
     pub targets: Vec<AudioCodec>,
     pub naming: NamingTemplate,
@@ -105,9 +111,12 @@ pub struct DesktopController {
     pub focused_row: usize,
 
     pub is_ripping: bool,
+    pub is_paused: bool,
+    pub control: ExtractionControl,
     pub active_phase_label: String,
     pub album_progress_pct: u8,
     pub status_banner: String,
+    pub last_diagnostics_preview: Option<String>,
 
     pub last_outcome: Option<RipOutcome>,
     pub last_reverification: Option<ReverificationRecord>,
@@ -118,7 +127,8 @@ pub struct DesktopController {
 
 impl DesktopController {
     pub fn new(journal: Journal, archive_root: PathBuf) -> Self {
-        let mut drives: Vec<String> = discover_system_drives().into_iter().map(|d| d.id).collect();
+        let system_drives = discover_system_drives();
+        let mut drives: Vec<String> = system_drives.iter().map(|d| d.id.clone()).collect();
         drives.push("sim:golden".into());
 
         let service = RipService::new(journal);
@@ -132,9 +142,11 @@ impl DesktopController {
             offline_mode: true,
             network_disclosure_acknowledged: false,
             available_drives: drives,
+            discovered_system_drives: system_drives,
             active_drive_id: "sim:golden".into(),
             active_profile: None,
             active_snapshot: None,
+            last_probe_notes: Vec::new(),
             mode: ExtractionMode::Secure,
             targets: vec![AudioCodec::Flac],
             naming: NamingTemplate::default(),
@@ -145,15 +157,208 @@ impl DesktopController {
             track_rows: Vec::new(),
             focused_row: 0,
             is_ripping: false,
+            is_paused: false,
+            control: ExtractionControl::default(),
             active_phase_label: "Idle".into(),
             album_progress_pct: 0,
             status_banner: "Ready — offline mode active (no network connections will be made)"
                 .into(),
+            last_diagnostics_preview: None,
             last_outcome: None,
             last_reverification: None,
             history,
             service,
         }
+    }
+
+    pub fn refresh_drives(&mut self) {
+        self.discovered_system_drives = discover_system_drives();
+        let mut drives: Vec<String> = self
+            .discovered_system_drives
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        drives.push("sim:golden".into());
+        self.available_drives = drives;
+        if !self.available_drives.contains(&self.active_drive_id) {
+            self.active_drive_id = self
+                .available_drives
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "sim:golden".into());
+        }
+    }
+
+    pub fn cycle_drive(&mut self) {
+        if self.available_drives.is_empty() || self.is_ripping {
+            return;
+        }
+        let idx = self
+            .available_drives
+            .iter()
+            .position(|d| d == &self.active_drive_id)
+            .unwrap_or(0);
+        let next = (idx + 1) % self.available_drives.len();
+        self.active_drive_id = self.available_drives[next].clone();
+        let _ = self.load_active_drive();
+    }
+
+    pub fn open_active_drive(&self) -> Result<Box<dyn Drive>, AppError> {
+        if let Some(sys) = self
+            .discovered_system_drives
+            .iter()
+            .find(|d| d.id == self.active_drive_id)
+            .cloned()
+        {
+            return open_system_drive(sys).map_err(AppError::Drive);
+        }
+        Ok(Box::new(SimulatedDrive::from_fixture(
+            self.active_drive_id.clone(),
+            FixtureConfig::default(),
+        )))
+    }
+
+    pub fn load_active_drive(&mut self) -> Result<(), AppError> {
+        let mut drv = self.open_active_drive()?;
+        self.load_drive(drv.as_mut())
+    }
+
+    pub fn probe_active_drive(&mut self) -> Result<(), AppError> {
+        let mut drv = self.open_active_drive()?;
+        let report = run_readonly_drive_probe(drv.as_mut())?;
+        self.active_profile = Some(report.updated_profile);
+        self.last_probe_notes = report.limitations;
+        self.status_banner = format!(
+            "Read-only probe complete for {} (TOC={}, RawAudio={}, SecureQualified={})",
+            report.drive_id,
+            report.toc_readable,
+            report.raw_audio_readable,
+            report.qualified_for_secure
+        );
+        Ok(())
+    }
+
+    pub fn cycle_mode(&mut self) {
+        if self.is_ripping {
+            return;
+        }
+        self.mode = match self.mode {
+            ExtractionMode::Secure => ExtractionMode::TestAndCopy,
+            ExtractionMode::TestAndCopy => ExtractionMode::Burst,
+            ExtractionMode::Burst => ExtractionMode::Secure,
+        };
+    }
+
+    pub fn cycle_lossless_format(&mut self) {
+        if self.is_ripping {
+            return;
+        }
+        let has_flac = self.targets.contains(&AudioCodec::Flac);
+        let has_wav = self.targets.contains(&AudioCodec::Wav);
+        self.targets = match (has_flac, has_wav) {
+            (true, false) => vec![AudioCodec::Wav],
+            (false, true) => vec![AudioCodec::Flac, AudioCodec::Wav],
+            _ => vec![AudioCodec::Flac],
+        };
+    }
+
+    pub fn move_focus_up(&mut self) {
+        if self.focused_row > 0 {
+            self.focused_row -= 1;
+        }
+    }
+
+    pub fn move_focus_down(&mut self) {
+        if self.focused_row + 1 < self.track_rows.len() {
+            self.focused_row += 1;
+        }
+    }
+
+    pub fn toggle_focused_selection(&mut self) {
+        let idx = self.focused_row;
+        self.toggle_track_selection(idx);
+    }
+
+    pub fn toggle_focused_expanded(&mut self) {
+        let idx = self.focused_row;
+        self.toggle_row_expanded(idx);
+    }
+
+    pub fn request_cancel(&mut self) {
+        self.control.cancel.store(true, Ordering::SeqCst);
+        self.status_banner = "Cancellation requested — waiting for active device command".into();
+    }
+
+    pub fn toggle_pause(&mut self) {
+        if !self.is_ripping {
+            return;
+        }
+        self.is_paused = !self.is_paused;
+        self.control.pause.store(self.is_paused, Ordering::SeqCst);
+        self.status_banner = if self.is_paused {
+            "Paused between safe chunks".into()
+        } else {
+            "Resumed extraction".into()
+        };
+    }
+
+    pub fn select_only_affected_tracks(&mut self) {
+        let affected: BTreeSet<TrackNumber> =
+            self.affected_tracks_for_retry().into_iter().collect();
+        if affected.is_empty() {
+            return;
+        }
+        for row in &mut self.track_rows {
+            row.selected = affected.contains(&row.number);
+        }
+        self.screen = AppScreen::Workspace;
+        self.status_banner = format!("Selected {} affected track(s) for retry", affected.len());
+    }
+
+    pub fn clear_history_keep_audio(&mut self) -> Result<(), AppError> {
+        self.service.journal().clear_history()?;
+        self.history.clear();
+        self.status_banner = "Session history cleared (archived audio files untouched)".into();
+        Ok(())
+    }
+
+    /// Build a `RipRequest` snapshot suitable for running on a background worker thread (ADR-01).
+    pub fn build_rip_request(&self, dry_run_no_publish: bool) -> RipRequest {
+        let selected: Vec<TrackNumber> = self
+            .track_rows
+            .iter()
+            .filter(|r| r.selected)
+            .map(|r| r.number)
+            .collect();
+        let mut req = RipRequest::default_secure_flac(self.archive_root.clone());
+        req.mode = self.mode;
+        req.targets = self.targets.clone();
+        req.portable_root = self.portable_root.clone();
+        req.selected_tracks = Some(selected);
+        req.metadata = self.metadata.clone();
+        req.naming = self.naming.clone();
+        req.offline = self.offline_mode;
+        req.dry_run_no_publish = dry_run_no_publish;
+        req
+    }
+
+    /// Apply a completed background `RipOutcome` back onto the UI controller state.
+    pub fn finish_background_extraction(&mut self, outcome: RipOutcome) {
+        self.is_ripping = false;
+        self.is_paused = false;
+        self.control.cancel.store(false, Ordering::SeqCst);
+        self.control.pause.store(false, Ordering::SeqCst);
+        self.apply_manifest_to_rows(&outcome.manifest);
+        self.album_progress_pct = 100;
+        self.active_phase_label = if outcome.manifest.complete_lossless_archive {
+            "Complete lossless archive".into()
+        } else {
+            "Review required".into()
+        };
+        self.status_banner = summarize_manifest_prioritizing_problems(&outcome.manifest);
+        self.history = self.service.journal().list_jobs().unwrap_or_default();
+        self.last_outcome = Some(outcome);
+        self.screen = AppScreen::Review;
     }
 
     pub fn load_drive(&mut self, drive: &mut dyn Drive) -> Result<(), AppError> {

@@ -159,6 +159,61 @@ fn cli_exits_3_on_unresolved_and_2_on_invalid_drive() {
     assert_eq!(out.status.code(), Some(3));
 }
 
+#[test]
+fn cli_probe_calibrate_lookup_offline_and_history() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("journal.sqlite");
+
+    // 1. `rcr probe --drive sim:golden --json`
+    let probe_out = Command::new(rcr_bin())
+        .args(["probe", "--drive", "sim:golden", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(probe_out.status.code(), Some(0));
+    let probe_json: serde_json::Value = serde_json::from_slice(&probe_out.stdout).unwrap();
+    assert_eq!(probe_json["tocReadable"], true);
+    assert_eq!(probe_json["rawAudioReadable"], true);
+
+    // 2. `rcr calibrate` with manual offset persists profile and visibly downgrades secure qualification
+    let cal_out = Command::new(rcr_bin())
+        .args([
+            "calibrate",
+            "--drive",
+            "sim:golden",
+            "--offset",
+            "+6",
+            "--source",
+            "manual",
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cal_out.status.code(), Some(0));
+    let cal_json: serde_json::Value = serde_json::from_slice(&cal_out.stdout).unwrap();
+    assert_eq!(cal_json["offset"]["frames"], 6);
+    assert_eq!(cal_json["offset"]["source"], "manual_declaration");
+
+    // 3. `rcr lookup --drive sim:golden --offline --json` makes zero network calls
+    let lookup_out = Command::new(rcr_bin())
+        .args(["lookup", "--drive", "sim:golden", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(lookup_out.status.code(), Some(0));
+    let lookup_json: serde_json::Value = serde_json::from_slice(&lookup_out.stdout).unwrap();
+    assert_eq!(lookup_json["offline"], true);
+
+    // 4. `rcr history --db ... --json`
+    let hist_out = Command::new(rcr_bin())
+        .args(["history", "--db", db.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(hist_out.status.code(), Some(0));
+    let hist_json: serde_json::Value = serde_json::from_slice(&hist_out.stdout).unwrap();
+    assert!(hist_json.as_array().unwrap().is_empty());
+}
+
 fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir(root) {

@@ -1,29 +1,452 @@
 use crate::controller::{AppScreen, DesktopController, ThemeMode};
-use gpui::{Context, Window, div, prelude::*, px, rgb};
-use rcr_drive::{FixtureConfig, SimulatedDrive};
+use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px, rgb};
+use rcr_app::{Journal, RipService};
+use rcr_core::ExtractionMode;
+use std::sync::atomic::Ordering;
 
 /// Main GPUI desktop view for Rusty CD Ripper (PRD §3, ADR-01).
+/// Performs all optical I/O and encoding on a background executor so the GPUI thread never blocks.
 pub struct RustyCdRipperView {
     pub controller: DesktopController,
+    focus_handle: FocusHandle,
 }
 
 impl RustyCdRipperView {
-    pub fn new(controller: DesktopController) -> Self {
-        Self { controller }
+    pub fn new(controller: DesktopController, cx: &mut Context<Self>) -> Self {
+        Self {
+            controller,
+            focus_handle: cx.focus_handle(),
+        }
     }
 
-    fn palette(&self) -> (u32, u32, u32, u32, u32) {
+    fn palette(&self) -> (u32, u32, u32, u32, u32, u32) {
         match self.controller.theme {
-            // (bg, surface, border, fg, accent)
-            ThemeMode::Dark => (0x12151B, 0x1B202A, 0x2F3747, 0xEDF2F7, 0x3B82F6),
-            ThemeMode::Light => (0xF5F7FA, 0xFFFFFF, 0xCBD5E1, 0x0F172A, 0x2563EB),
+            // (bg, surface, border, fg, accent, muted)
+            ThemeMode::Dark => (0x12151B, 0x1B202A, 0x2F3747, 0xEDF2F7, 0x3B82F6, 0x94A3B8),
+            ThemeMode::Light => (0xF5F7FA, 0xFFFFFF, 0xCBD5E1, 0x0F172A, 0x2563EB, 0x475569),
         }
+    }
+
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        match ev.keystroke.key.as_str() {
+            "up" => {
+                self.controller.move_focus_up();
+                cx.notify();
+            }
+            "down" => {
+                self.controller.move_focus_down();
+                cx.notify();
+            }
+            "space" => {
+                self.controller.toggle_focused_selection();
+                cx.notify();
+            }
+            "enter" => {
+                self.controller.toggle_focused_expanded();
+                cx.notify();
+            }
+            "escape" => {
+                if self.controller.is_ripping {
+                    self.controller.request_cancel();
+                    cx.notify();
+                }
+            }
+            "z" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
+                self.controller.undo_metadata_edit();
+                cx.notify();
+            }
+            _ => {}
+        }
+    }
+
+    fn start_background_rip(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_ripping {
+            return;
+        }
+        let Ok(mut drive) = self.controller.open_active_drive() else {
+            self.controller.status_banner =
+                format!("Failed to open drive {}", self.controller.active_drive_id);
+            cx.notify();
+            return;
+        };
+
+        self.controller.is_ripping = true;
+        self.controller.is_paused = false;
+        self.controller
+            .control
+            .cancel
+            .store(false, Ordering::SeqCst);
+        self.controller.control.pause.store(false, Ordering::SeqCst);
+        self.controller.active_phase_label = "Reading (background worker)".into();
+        self.controller.album_progress_pct = 5;
+        self.controller.status_banner = format!(
+            "Extracting from {} in {:?} mode...",
+            self.controller.active_drive_id, self.controller.mode
+        );
+
+        let req = self.controller.build_rip_request(false);
+        let ctrl = self.controller.control.clone();
+        cx.notify();
+
+        // ADR-01: Run optical I/O, encoding, and verification on background executor — NEVER block GPUI thread!
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let journal = Journal::open_in_memory()?;
+                    let svc = RipService::new(journal);
+                    svc.run_rip(drive.as_mut(), &req, &ctrl, None)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(outcome) => view.controller.finish_background_extraction(outcome),
+                    Err(e) => {
+                        view.controller.is_ripping = false;
+                        view.controller.is_paused = false;
+                        view.controller.active_phase_label = "Failed".into();
+                        view.controller.status_banner = format!("Extraction failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_first_run(
+        &self,
+        surface: u32,
+        border: u32,
+        accent: u32,
+        muted: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let drive_summary = match &self.controller.active_profile {
+            Some(p) => format!(
+                "{} {} (FW {}, {:?}, bridge={}) | Offset: {:?} | Cache: {} | Qualified: {}",
+                p.key.vendor,
+                p.key.model,
+                p.key.firmware,
+                p.key.transport,
+                p.key.usb_bridge.as_deref().unwrap_or("none"),
+                p.offset.source(),
+                p.caps.cache_policy.label(),
+                p.qualified_for_secure()
+            ),
+            None => "No drive inspected yet".into(),
+        };
+
+        let mut panel = div()
+            .flex_1()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xl().child("First-Run Setup & Drive Qualification"))
+            .child(
+                div()
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(format!(
+                        "Archive Root: {}",
+                        self.controller.archive_root.display()
+                    ))
+                    .child(format!(
+                        "Portable Root: {}",
+                        self.controller
+                            .portable_root
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "(disabled)".into())
+                    ))
+                    .child(format!(
+                        "Network Mode: {}",
+                        if self.controller.offline_mode {
+                            "Offline (zero network connections)"
+                        } else {
+                            "Online lookups enabled (sends only Disc ID / TOC; never uploads audio or local paths)"
+                        }
+                    ))
+                    .child(
+                        div()
+                            .text_color(rgb(muted))
+                            .child("Privacy: No telemetry, no audio uploads, and no serial numbers or home paths in diagnostics."),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(format!("Detected Drive: {drive_summary}"))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-first-run-probe")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child("Run Guided Read-Only Check")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let _ = this.controller.probe_active_drive();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-first-run-offline")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(if self.controller.offline_mode {
+                                        "Enable Online Lookups"
+                                    } else {
+                                        "Stay Offline"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.offline_mode = !this.controller.offline_mode;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-first-run-continue")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(accent))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child("Proceed to Disc Workspace")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.network_disclosure_acknowledged = true;
+                                        this.controller.screen = AppScreen::Workspace;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            );
+
+        for note in &self.controller.last_probe_notes {
+            panel = panel.child(div().text_color(rgb(muted)).child(format!("  • {note}")));
+        }
+
+        panel
+    }
+
+    fn render_review(
+        &self,
+        surface: u32,
+        border: u32,
+        accent: u32,
+        muted: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let affected = self.controller.affected_tracks_for_retry();
+        let mut panel = div()
+            .flex_1()
+            .p_6()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(div().text_xl().child("Extraction Review & Verification"))
+            .child(
+                div()
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .child(self.controller.status_banner.clone()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("btn-review-retry")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(if affected.is_empty() { surface } else { accent }))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(format!("Retry Affected Tracks ({})", affected.len()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.select_only_affected_tracks();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-review-reverify")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Verify Saved Files Offline")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                match this.controller.reverify_last_archive() {
+                                    Ok(rec) => {
+                                        this.controller.status_banner = format!(
+                                            "Offline reverification: all_passed={} ({} file(s) checked)",
+                                            rec.all_passed,
+                                            rec.entries.len()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        this.controller.status_banner =
+                                            format!("Reverification unavailable: {e}");
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-review-diag")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Generate Sanitized Diagnostic Report")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.last_diagnostics_preview =
+                                    this.controller.export_last_diagnostics();
+                                cx.notify();
+                            })),
+                    ),
+            );
+
+        if let Some(ref rev) = self.controller.last_reverification {
+            let mut rev_box = div()
+                .p_3()
+                .bg(rgb(surface))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(format!(
+                    "Latest Reverification ({}) — all_passed={}",
+                    rev.checked_utc.to_rfc3339(),
+                    rev.all_passed
+                ));
+            for e in &rev.entries {
+                rev_box = rev_box.child(format!(
+                    "  Track {:02} {} => {:?} ({})",
+                    e.track_number.get(),
+                    e.relative_path,
+                    e.status,
+                    e.detail
+                ));
+            }
+            panel = panel.child(rev_box);
+        }
+
+        if let Some(ref diag) = self.controller.last_diagnostics_preview {
+            panel = panel.child(
+                div()
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .text_color(rgb(muted))
+                    .child(diag.lines().take(18).collect::<Vec<_>>().join("\n")),
+            );
+        }
+
+        panel
+    }
+
+    fn render_history(
+        &self,
+        surface: u32,
+        border: u32,
+        muted: u32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mut panel = div().flex_1().p_6().flex().flex_col().gap_3().child(
+            div()
+                .flex()
+                .justify_between()
+                .items_center()
+                .child(div().text_xl().child("Session History"))
+                .child(
+                    div()
+                        .id("btn-clear-history")
+                        .px_3()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(border))
+                        .child("Clear History (Keep Audio)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let _ = this.controller.clear_history_keep_audio();
+                            cx.notify();
+                        })),
+                ),
+        );
+
+        if self.controller.history.is_empty() {
+            panel = panel.child(
+                div()
+                    .text_color(rgb(muted))
+                    .child("No rip sessions recorded yet."),
+            );
+        } else {
+            for job in &self.controller.history {
+                panel = panel.child(
+                    div()
+                        .p_2()
+                        .bg(rgb(surface))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .child(format!(
+                            "{} | {} | {:?} | {:?} | complete={} | {}",
+                            job.created_utc.to_rfc3339(),
+                            job.drive_id,
+                            job.mode,
+                            job.phase,
+                            job.complete,
+                            job.archive_dir
+                        )),
+                );
+            }
+        }
+
+        panel
+    }
+}
+
+impl Focusable for RustyCdRipperView {
+    fn focus_handle(&self, _cx: &gpui::App) -> FocusHandle {
+        self.focus_handle.clone()
     }
 }
 
 impl Render for RustyCdRipperView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, surface, border, fg, accent) = self.palette();
+        let (bg, surface, border, fg, accent, muted) = self.palette();
         let qualified = self
             .controller
             .active_profile
@@ -43,16 +466,36 @@ impl Render for RustyCdRipperView {
                 div()
                     .flex()
                     .items_center()
-                    .gap_3()
+                    .gap_2()
                     .child(div().text_lg().child("Rusty CD Ripper"))
                     .child(
                         div()
+                            .id("btn-drive-cycle")
                             .px_2()
                             .py_1()
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!("Drive: {}", self.controller.active_drive_id)),
+                            .child(format!("Drive: {}", self.controller.active_drive_id))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cycle_drive();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-refresh")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Refresh")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.refresh_drives();
+                                let _ = this.controller.load_active_drive();
+                                cx.notify();
+                            })),
                     )
                     .child(
                         div()
@@ -73,6 +516,20 @@ impl Render for RustyCdRipperView {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .child(
+                        div()
+                            .id("btn-setup")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Setup")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.screen = AppScreen::FirstRun;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .id("btn-workspace")
@@ -124,127 +581,222 @@ impl Render for RustyCdRipperView {
                             .border_1()
                             .border_color(rgb(border))
                             .child(match self.controller.theme {
-                                ThemeMode::Dark => "Light Theme",
-                                ThemeMode::Light => "Dark Theme",
+                                ThemeMode::Dark => "Light",
+                                ThemeMode::Light => "Dark",
                             })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.toggle_theme();
                                 cx.notify();
                             })),
                     )
+                    .child(if self.controller.is_ripping {
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .id("btn-pause")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(if self.controller.is_paused {
+                                        "Resume"
+                                    } else {
+                                        "Pause"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.toggle_pause();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-cancel")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(0xB91C1C))
+                                    .text_color(rgb(0xFFFFFF))
+                                    .child("Cancel")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.request_cancel();
+                                        cx.notify();
+                                    })),
+                            )
+                    } else {
+                        div().child(
+                            div()
+                                .id("btn-rip")
+                                .px_3()
+                                .py_1()
+                                .rounded_md()
+                                .bg(rgb(accent))
+                                .text_color(rgb(0xFFFFFF))
+                                .child(match self.controller.mode {
+                                    ExtractionMode::Secure => "Rip (Secure)",
+                                    ExtractionMode::TestAndCopy => "Rip (Test & Copy)",
+                                    ExtractionMode::Burst => "Rip (Burst)",
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.start_background_rip(cx);
+                                })),
+                        )
+                    }),
+            );
+
+        let body = match self.controller.screen {
+            AppScreen::FirstRun => div()
+                .flex_1()
+                .flex()
+                .child(self.render_first_run(surface, border, accent, muted, cx)),
+            AppScreen::Review => div()
+                .flex_1()
+                .flex()
+                .child(self.render_review(surface, border, accent, muted, cx)),
+            AppScreen::History => div()
+                .flex_1()
+                .flex()
+                .child(self.render_history(surface, border, muted, cx)),
+            AppScreen::Workspace => {
+                let album_title = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.album.value.clone())
+                    .unwrap_or_else(|| "No Disc Loaded".into());
+                let album_artist = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .map(|m| m.album_artist.value.clone())
+                    .unwrap_or_default();
+                let formats_label: String = self
+                    .controller
+                    .targets
+                    .iter()
+                    .map(|c| c.name().to_uppercase())
+                    .collect::<Vec<_>>()
+                    .join(" + ");
+
+                let sidebar = div()
+                    .w(px(280.0))
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_r_1()
+                    .border_color(rgb(border))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().text_base().child("Album & Extraction Settings"))
+                    .child(div().child(format!("Album: {album_title}")))
+                    .child(div().child(format!("Artist: {album_artist}")))
+                    .child(div().text_color(rgb(muted)).child(format!(
+                        "Archive: {}",
+                        self.controller.archive_root.display()
+                    )))
                     .child(
                         div()
-                            .id("btn-rip")
-                            .px_3()
+                            .id("btn-mode")
+                            .px_2()
                             .py_1()
                             .rounded_md()
-                            .bg(rgb(accent))
-                            .text_color(rgb(0xFFFFFF))
-                            .child(if self.controller.is_ripping {
-                                "Ripping..."
-                            } else {
-                                "Rip Selected (Secure)"
-                            })
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(format!(
+                                "Mode: {:?} (click to switch)",
+                                self.controller.mode
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if !this.controller.is_ripping {
-                                    let mut sim = SimulatedDrive::from_fixture(
-                                        this.controller.active_drive_id.clone(),
-                                        FixtureConfig::default(),
-                                    );
-                                    let _ = this.controller.run_extraction(&mut sim, false);
-                                    cx.notify();
-                                }
+                                this.controller.cycle_mode();
+                                cx.notify();
                             })),
-                    ),
-            );
+                    )
+                    .child(
+                        div()
+                            .id("btn-format")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(format!("Format: {formats_label} (click to switch)"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cycle_lossless_format();
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().child(format!(
+                        "Phase: {} ({}%)",
+                        self.controller.active_phase_label, self.controller.album_progress_pct
+                    )))
+                    .child(
+                        div()
+                            .text_color(rgb(muted))
+                            .child("Keys: ↑/↓ focus, Space select, Enter expand, Esc cancel"),
+                    );
 
-        let album_title = self
-            .controller
-            .metadata
-            .as_ref()
-            .map(|m| m.album.value.clone())
-            .unwrap_or_else(|| "No Disc Loaded".into());
-        let album_artist = self
-            .controller
-            .metadata
-            .as_ref()
-            .map(|m| m.album_artist.value.clone())
-            .unwrap_or_default();
+                // Central track table with SEPARATE Extraction, Reference, and File Check columns (PRD §5)
+                let mut table = div().flex_1().p_3().flex().flex_col().gap_2().child(
+                    div()
+                        .flex()
+                        .justify_between()
+                        .px_2()
+                        .py_1()
+                        .bg(rgb(surface))
+                        .border_1()
+                        .border_color(rgb(border))
+                        .child(
+                            "# | Title | Artist | Duration | Extraction | Reference | File Check",
+                        ),
+                );
 
-        let sidebar = div()
-            .w(px(260.0))
-            .p_3()
-            .bg(rgb(surface))
-            .border_r_1()
-            .border_color(rgb(border))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(div().text_base().child("Album Details"))
-            .child(div().child(format!("Album: {album_title}")))
-            .child(div().child(format!("Artist: {album_artist}")))
-            .child(div().child(format!(
-                "Archive Root: {}",
-                self.controller.archive_root.display()
-            )))
-            .child(div().child(format!(
-                "Mode: {:?} | Offline: {}",
-                self.controller.mode, self.controller.offline_mode
-            )))
-            .child(div().child(format!("Phase: {}", self.controller.active_phase_label)));
+                for (idx, row) in self.controller.track_rows.iter().enumerate() {
+                    let is_focused = idx == self.controller.focused_row;
+                    let sel_mark = if row.selected { "[x]" } else { "[ ]" };
+                    let line = format!(
+                        "{sel_mark} {:02} | {} | {} | {} | {} | {} | {}",
+                        row.number.get(),
+                        row.title,
+                        row.artist,
+                        row.duration_label,
+                        row.extraction_badge,
+                        row.reference_badge,
+                        row.file_check_badge
+                    );
+                    let mut row_el = div()
+                        .id(("track-row", idx))
+                        .flex()
+                        .flex_col()
+                        .px_2()
+                        .py_1()
+                        .bg(rgb(surface))
+                        .border_1()
+                        .border_color(rgb(if is_focused { accent } else { border }))
+                        .child(line)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.controller.focused_row = idx;
+                            this.controller.toggle_row_expanded(idx);
+                            cx.notify();
+                        }));
 
-        // Central track table with SEPARATE Extraction, Reference, and File Check columns (PRD §5)
-        let mut table = div().flex_1().p_3().flex().flex_col().gap_2().child(
-            div()
-                .flex()
-                .justify_between()
-                .px_2()
-                .py_1()
-                .bg(rgb(surface))
-                .border_1()
-                .border_color(rgb(border))
-                .child("# | Title | Artist | Duration | Extraction | Reference | File Check"),
-        );
-
-        for (idx, row) in self.controller.track_rows.iter().enumerate() {
-            let sel_mark = if row.selected { "[x]" } else { "[ ]" };
-            let line = format!(
-                "{sel_mark} {:02} | {} | {} | {} | {} | {} | {}",
-                row.number.get(),
-                row.title,
-                row.artist,
-                row.duration_label,
-                row.extraction_badge,
-                row.reference_badge,
-                row.file_check_badge
-            );
-            let mut row_el = div()
-                .id(("track-row", idx))
-                .flex()
-                .flex_col()
-                .px_2()
-                .py_1()
-                .bg(rgb(surface))
-                .border_1()
-                .border_color(rgb(border))
-                .child(line)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.controller.toggle_row_expanded(idx);
-                    cx.notify();
-                }));
-
-            if row.expanded {
-                let details = row.problem_details_text();
-                if details.is_empty() {
-                    row_el = row_el.child("  No problem ranges recorded.");
-                } else {
-                    for d in details {
-                        row_el = row_el.child(format!("  {d}"));
+                    if row.expanded {
+                        let details = row.problem_details_text();
+                        if details.is_empty() {
+                            row_el = row_el.child("  No problem ranges recorded.");
+                        } else {
+                            for d in details {
+                                row_el = row_el.child(format!("  {d}"));
+                            }
+                        }
                     }
+                    table = table.child(row_el);
                 }
+
+                div().flex_1().flex().child(sidebar).child(table)
             }
-            table = table.child(row_el);
-        }
+        };
 
         let footer = div()
             .px_4()
@@ -255,13 +807,15 @@ impl Render for RustyCdRipperView {
             .child(self.controller.status_banner.clone());
 
         div()
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .flex()
             .flex_col()
             .bg(rgb(bg))
             .text_color(rgb(fg))
             .child(top_bar)
-            .child(div().flex_1().flex().child(sidebar).child(table))
+            .child(body)
             .child(footer)
     }
 }

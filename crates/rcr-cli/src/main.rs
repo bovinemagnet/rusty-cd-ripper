@@ -1,16 +1,18 @@
+use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use rcr_app::{AppError, Journal, RipRequest, RipService};
 use rcr_audio::{AudioCodec, Mp3Preset};
 use rcr_core::{
-    AccurateRipStatus, Drive, DriveError, ExtractionMode, ExtractionResult, RipManifestV1,
-    TrackNumber, musicbrainz_disc_id, render_text_report,
+    AccurateRipStatus, Drive, DriveError, ExtractionMode, ExtractionResult, OffsetCorrection,
+    OffsetSource, RipManifestV1, TrackNumber, musicbrainz_disc_id, render_text_report,
 };
 use rcr_drive::{
     ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
     run_readonly_drive_probe,
 };
+use rcr_providers::{DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError, ProviderCache};
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// Architecture §4 standardized CLI exit codes.
@@ -74,6 +76,23 @@ impl From<Mp3PresetArg> for Mp3Preset {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum OffsetSourceArg {
+    Manual,
+    Calibrated,
+    MeasuredZero,
+}
+
+impl From<OffsetSourceArg> for OffsetSource {
+    fn from(value: OffsetSourceArg) -> Self {
+        match value {
+            OffsetSourceArg::Manual => OffsetSource::ManualDeclaration,
+            OffsetSourceArg::Calibrated => OffsetSource::Calibrated,
+            OffsetSourceArg::MeasuredZero => OffsetSource::MeasuredZero,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 enum Commands {
     /// Enumerate available optical drives (plus built-in simulator target).
@@ -89,6 +108,50 @@ enum Commands {
         fixture: Option<PathBuf>,
         #[arg(long)]
         offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a guided read-only hardware capability probe on a drive.
+    Probe {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist signed offset calibration or manual declaration for a drive profile (FR-03).
+    Calibrate {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        #[arg(long, allow_hyphen_values = true)]
+        offset: i32,
+        #[arg(long, value_enum, default_value = "manual")]
+        source: OffsetSourceArg,
+        #[arg(long)]
+        db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Look up MusicBrainz release candidates for an inserted disc (respecting offline & 1 req/s rate limit).
+    Lookup {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        fixture: Option<PathBuf>,
+        #[arg(long)]
+        cache_db: Option<PathBuf>,
+        #[arg(long)]
+        offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List recorded rip sessions from a SQLite journal database.
+    History {
+        #[arg(long)]
+        db: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -162,6 +225,10 @@ struct DriveListEntry {
     id: String,
     device_path: String,
     platform: String,
+    vendor: String,
+    model: String,
+    firmware: String,
+    usb_bridge: Option<String>,
     hardware_qualified: bool,
     notes: String,
 }
@@ -170,6 +237,10 @@ struct DriveListEntry {
 #[serde(rename_all = "camelCase")]
 struct InspectOutput {
     drive_id: String,
+    vendor: String,
+    model: String,
+    firmware: String,
+    usb_bridge: Option<String>,
     musicbrainz_disc_id: String,
     audio_tracks: usize,
     audio_lead_out_lba: i32,
@@ -192,6 +263,10 @@ fn run(cli: Cli) -> u8 {
                     id: d.id,
                     device_path: d.device_path,
                     platform: d.platform,
+                    vendor: d.profile.key.vendor,
+                    model: d.profile.key.model,
+                    firmware: d.profile.key.firmware,
+                    usb_bridge: d.profile.key.usb_bridge,
                     hardware_qualified: d.hardware_qualified,
                     notes: d.notes,
                 })
@@ -200,6 +275,10 @@ fn run(cli: Cli) -> u8 {
                 id: "sim:golden".into(),
                 device_path: "virtual://golden-two-track".into(),
                 platform: "virtual".into(),
+                vendor: "RCR".into(),
+                model: "SimDrive-golden-two-track".into(),
+                firmware: "1.00".into(),
+                usb_bridge: None,
                 hardware_qualified: true,
                 notes: "Built-in deterministic §5 offline simulator".into(),
             });
@@ -207,9 +286,21 @@ fn run(cli: Cli) -> u8 {
                 println!("{}", serde_json::to_string_pretty(&list).unwrap());
             } else {
                 for d in &list {
+                    let bridge = d
+                        .usb_bridge
+                        .as_deref()
+                        .map(|b| format!(" via {b}"))
+                        .unwrap_or_default();
                     println!(
-                        "{} [{}] qualified={} — {}",
-                        d.id, d.device_path, d.hardware_qualified, d.notes
+                        "{} [{}] {} {} (FW {}){} qualified={} — {}",
+                        d.id,
+                        d.device_path,
+                        d.vendor,
+                        d.model,
+                        d.firmware,
+                        bridge,
+                        d.hardware_qualified,
+                        d.notes
                     );
                 }
             }
@@ -233,20 +324,28 @@ fn run(cli: Cli) -> u8 {
                 Ok(snap) => {
                     let probe = run_readonly_drive_probe(drv.as_mut()).ok();
                     let mb_id = musicbrainz_disc_id(&snap.layout).unwrap_or_default();
+                    let prof = drv.profile();
                     let out = InspectOutput {
                         drive_id: drv.id().to_string(),
+                        vendor: prof.key.vendor.clone(),
+                        model: prof.key.model.clone(),
+                        firmware: prof.key.firmware.clone(),
+                        usb_bridge: prof.key.usb_bridge.clone(),
                         musicbrainz_disc_id: mb_id,
                         audio_tracks: snap.layout.audio_tracks.len(),
                         audio_lead_out_lba: snap.layout.audio_lead_out_lba.0,
-                        qualified_for_secure: drv.profile().qualified_for_secure(),
+                        qualified_for_secure: prof.qualified_for_secure(),
                         limitations: probe.map(|p| p.limitations).unwrap_or_default(),
                     };
                     if json {
                         println!("{}", serde_json::to_string_pretty(&out).unwrap());
                     } else {
                         println!(
-                            "Drive: {} | DiscID: {} | Tracks: {} | Secure qualified: {}",
+                            "Drive: {} ({} {} FW {}) | DiscID: {} | Tracks: {} | Secure qualified: {}",
                             out.drive_id,
+                            out.vendor,
+                            out.model,
+                            out.firmware,
                             out.musicbrainz_disc_id,
                             out.audio_tracks,
                             out.qualified_for_secure
@@ -255,6 +354,219 @@ fn run(cli: Cli) -> u8 {
                     EXIT_OK
                 }
                 Err(e) => map_drive_error(e),
+            }
+        }
+
+        Commands::Probe {
+            drive,
+            fixture,
+            json,
+        } => {
+            let mut drv = match open_drive(&drive, fixture.as_ref()) {
+                Ok(d) => d,
+                Err((code, msg)) => {
+                    eprintln!("error: {msg}");
+                    return code;
+                }
+            };
+            match run_readonly_drive_probe(drv.as_mut()) {
+                Ok(report) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                    } else {
+                        println!(
+                            "Probe {} | TOC={} RawAudio={} RepeatStable={} C2={} SecureQualified={}",
+                            report.drive_id,
+                            report.toc_readable,
+                            report.raw_audio_readable,
+                            report.repeat_read_stable,
+                            report.c2_reported,
+                            report.qualified_for_secure
+                        );
+                        for lim in &report.limitations {
+                            println!("  - {lim}");
+                        }
+                    }
+                    EXIT_OK
+                }
+                Err(e) => map_drive_error(e),
+            }
+        }
+
+        Commands::Calibrate {
+            drive,
+            fixture,
+            offset,
+            source,
+            db,
+            json,
+        } => {
+            let drv = match open_drive(&drive, fixture.as_ref()) {
+                Ok(d) => d,
+                Err((code, msg)) => {
+                    eprintln!("error: {msg}");
+                    return code;
+                }
+            };
+            let mut profile = drv.profile();
+            let src: OffsetSource = source.into();
+            profile.offset = OffsetCorrection::Known {
+                frames: offset,
+                source: src,
+                calibrated_utc: Some(Utc::now()),
+            };
+            profile.evidence_date_utc = Some(Utc::now());
+            let journal = match Journal::open(&db) {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            if let Err(e) = journal.upsert_drive_profile(&profile) {
+                eprintln!("error: {e}");
+                return EXIT_IO_FAILURE;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&profile).unwrap());
+            } else {
+                println!(
+                    "Saved profile {} (offset={:+} frames, source={:?}, qualified_for_secure={})",
+                    profile.key.canonical_id(),
+                    offset,
+                    profile.offset.source(),
+                    profile.qualified_for_secure()
+                );
+            }
+            EXIT_OK
+        }
+
+        Commands::Lookup {
+            drive,
+            fixture,
+            cache_db,
+            offline,
+            json,
+        } => {
+            let mut drv = match open_drive(&drive, fixture.as_ref()) {
+                Ok(d) => d,
+                Err((code, msg)) => {
+                    eprintln!("error: {msg}");
+                    return code;
+                }
+            };
+            let snap = match drv.inspect() {
+                Ok(s) => s,
+                Err(e) => return map_drive_error(e),
+            };
+            let cache = match cache_db {
+                Some(ref p) => match ProviderCache::open(p) {
+                    Ok(c) => Some(c),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return EXIT_IO_FAILURE;
+                    }
+                },
+                None => None,
+            };
+            let client = match MusicBrainzClient::new(DEFAULT_MB_BASE_URL, offline) {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            match rt.block_on(client.lookup_disc(&snap.layout, cache.as_ref())) {
+                Ok(outcome) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&outcome.candidates).unwrap()
+                        );
+                    } else if outcome.candidates.is_empty() {
+                        println!("No MusicBrainz releases found.");
+                    } else {
+                        if outcome.requires_user_selection {
+                            println!(
+                                "Found {} matching releases (explicit user selection required):",
+                                outcome.candidates.len()
+                            );
+                        }
+                        for (i, c) in outcome.candidates.iter().enumerate() {
+                            println!(
+                                "  [{}] {} — {} ({}, {}, cat={}, barcode={}, disc {}/{})",
+                                i + 1,
+                                c.artist,
+                                c.title,
+                                c.country.as_deref().unwrap_or("?"),
+                                c.date.as_deref().unwrap_or("?"),
+                                c.catalog_number.as_deref().unwrap_or("n/a"),
+                                c.barcode.as_deref().unwrap_or("n/a"),
+                                c.medium_position,
+                                c.medium_count
+                            );
+                        }
+                    }
+                    EXIT_OK
+                }
+                Err(MusicBrainzError::OfflineMode) => {
+                    let disc_id = musicbrainz_disc_id(&snap.layout).unwrap_or_default();
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::json!({
+                                "offline": true,
+                                "musicbrainzDiscId": disc_id,
+                                "candidates": []
+                            })
+                        );
+                    } else {
+                        println!(
+                            "Offline mode active (zero network calls). Local Disc ID: {disc_id}"
+                        );
+                    }
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    EXIT_IO_FAILURE
+                }
+            }
+        }
+
+        Commands::History { db, json } => {
+            let journal = match Journal::open(&db) {
+                Ok(j) => j,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            match journal.list_jobs() {
+                Ok(jobs) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&jobs).unwrap());
+                    } else if jobs.is_empty() {
+                        println!("No recorded sessions.");
+                    } else {
+                        for j in &jobs {
+                            println!(
+                                "{} | {} | {:?} | complete={} | {}",
+                                j.created_utc.to_rfc3339(),
+                                j.drive_id,
+                                j.phase,
+                                j.complete,
+                                j.archive_dir
+                            );
+                        }
+                    }
+                    EXIT_OK
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    EXIT_IO_FAILURE
+                }
             }
         }
 
@@ -495,7 +807,7 @@ fn build_targets(format: FormatArg, mp3: Option<Mp3Preset>) -> Vec<AudioCodec> {
     targets
 }
 
-fn load_fixture(path: &PathBuf) -> Result<FixtureConfig, String> {
+fn load_fixture(path: &Path) -> Result<FixtureConfig, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("failed to read fixture {}: {e}", path.display()))?;
     serde_json::from_str(&raw)

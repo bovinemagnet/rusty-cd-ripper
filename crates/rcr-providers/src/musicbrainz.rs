@@ -6,10 +6,62 @@ use rcr_core::{
 };
 use reqwest::StatusCode;
 use serde::Deserialize;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::Mutex;
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub retry_after_secs: Option<u64>,
+    pub body: String,
+}
+
+/// Transport abstraction for MusicBrainz HTTP requests enabling deterministic zero-socket testing (ADR-01, ADR-06).
+pub trait HttpFetcher: Send + Sync {
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, MusicBrainzError>> + Send + 'a>>;
+}
+
+pub struct ReqwestFetcher {
+    http: reqwest::Client,
+}
+
+impl HttpFetcher for ReqwestFetcher {
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<HttpResponse, MusicBrainzError>> + Send + 'a>> {
+        Box::pin(async move {
+            let resp = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+            let status = resp.status().as_u16();
+            let retry_after_secs = resp
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok());
+            let body = resp
+                .text()
+                .await
+                .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+            Ok(HttpResponse {
+                status,
+                retry_after_secs,
+                body,
+            })
+        })
+    }
+}
 
 pub const DEFAULT_MB_BASE_URL: &str = "https://musicbrainz.org/ws/2";
 pub const DEFAULT_USER_AGENT: &str =
@@ -71,7 +123,7 @@ pub struct LookupOutcome {
 
 pub struct MusicBrainzClient {
     base_url: String,
-    http: reqwest::Client,
+    fetcher: Arc<dyn HttpFetcher>,
     limiter: SerialRateLimiter,
     offline: bool,
     max_retries: u32,
@@ -99,14 +151,30 @@ impl MusicBrainzClient {
             .timeout(Duration::from_secs(15))
             .build()
             .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
-        Ok(Self {
+        Ok(Self::with_fetcher(
+            base_url,
+            Arc::new(ReqwestFetcher { http }),
+            offline,
+            min_request_interval,
+            base_backoff,
+        ))
+    }
+
+    pub fn with_fetcher(
+        base_url: impl Into<String>,
+        fetcher: Arc<dyn HttpFetcher>,
+        offline: bool,
+        min_request_interval: Duration,
+        base_backoff: Duration,
+    ) -> Self {
+        Self {
             base_url: base_url.into().trim_end_matches('/').to_string(),
-            http,
+            fetcher,
             limiter: SerialRateLimiter::new(min_request_interval),
             offline,
             max_retries: 3,
             base_backoff,
-        })
+        }
     }
 
     /// Look up releases for a physical disc layout (exact Disc ID first, then fuzzy TOC fallback, ADR-06).
@@ -262,53 +330,37 @@ impl MusicBrainzClient {
         let mut attempts = 0u32;
         loop {
             self.limiter.acquire().await;
-            let resp = self
-                .http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+            let resp = self.fetcher.get(url).await?;
 
-            let status = resp.status();
-            if status == StatusCode::NOT_FOUND {
+            if resp.status == StatusCode::NOT_FOUND.as_u16() {
                 return Ok(None);
             }
-            if status.is_success() {
-                let text = resp
-                    .text()
-                    .await
-                    .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
-                return Ok(Some(text));
+            if (200..300).contains(&resp.status) {
+                return Ok(Some(resp.body));
             }
 
-            if (status == StatusCode::TOO_MANY_REQUESTS
-                || status == StatusCode::SERVICE_UNAVAILABLE)
-                && attempts < self.max_retries
-            {
+            let is_transient = resp.status == StatusCode::TOO_MANY_REQUESTS.as_u16()
+                || resp.status == StatusCode::SERVICE_UNAVAILABLE.as_u16();
+            if is_transient && attempts < self.max_retries {
                 attempts += 1;
-                let retry_after = resp
-                    .headers()
-                    .get(reqwest::header::RETRY_AFTER)
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .map(Duration::from_secs);
-
-                let backoff = retry_after
+                let backoff = resp
+                    .retry_after_secs
+                    .map(Duration::from_secs)
                     .unwrap_or_else(|| self.base_backoff.saturating_mul(1u32 << attempts.min(4)));
                 tokio::time::sleep(backoff.min(Duration::from_secs(5))).await;
                 continue;
             }
 
-            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
-            {
+            if is_transient {
                 return Err(MusicBrainzError::TransientExhausted {
                     retries: attempts,
-                    status: status.as_u16(),
+                    status: resp.status,
                 });
             }
 
             return Err(MusicBrainzError::Network(format!(
-                "unexpected HTTP status {status}"
+                "unexpected HTTP status {}",
+                resp.status
             )));
         }
     }

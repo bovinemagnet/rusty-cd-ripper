@@ -167,7 +167,11 @@ pub fn open_system_drive(info: DiscoveredDrive) -> Result<Box<dyn Drive>, DriveE
     {
         Ok(Box::new(crate::macos::MacOsOpticalDrive::open(info)?))
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        Ok(Box::new(crate::linux::sg_io::LinuxSgIoDrive::open(info)?))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         Ok(Box::new(UnqualifiedSystemDrive { info }))
     }

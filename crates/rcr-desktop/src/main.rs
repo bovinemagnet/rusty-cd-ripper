@@ -18,7 +18,7 @@ fn main() {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             },
-            |_, cx| cx.new(|_| RustyCdRipperView::new(controller)),
+            |_, cx| cx.new(|cx| RustyCdRipperView::new(controller, cx)),
         )
         .detach();
     });

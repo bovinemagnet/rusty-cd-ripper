@@ -179,18 +179,45 @@ fn desktop_workspace_preserves_edits_undo_separate_badges_and_problem_timeline()
 }
 
 #[gpui::test]
-fn gpui_headless_window_renders_disc_workspace(cx: &mut gpui::TestAppContext) {
-    // M0/A07 exit condition: GPUI headless window instantiates and renders RustyCdRipperView
+fn gpui_headless_window_renders_all_four_screens_and_keyboard_controls(
+    cx: &mut gpui::TestAppContext,
+) {
+    // M0/A07 exit condition: GPUI headless window instantiates and renders FirstRun, Workspace, Review, and History
     let dir = tempdir().unwrap();
     let mut ctrl =
         DesktopController::new(Journal::open_in_memory().unwrap(), dir.path().to_path_buf());
     ctrl.load_default_simulator();
     assert_eq!(ctrl.track_rows.len(), 2);
 
-    let (view, cx) = cx.add_window_view(|_, _| rcr_desktop::RustyCdRipperView::new(ctrl));
+    let (view, cx) = cx.add_window_view(|_, cx| rcr_desktop::RustyCdRipperView::new(ctrl, cx));
     cx.run_until_parked();
-    view.read_with(cx, |v, _| {
-        assert_eq!(v.controller.track_rows.len(), 2);
+
+    for screen in [
+        rcr_desktop::AppScreen::FirstRun,
+        rcr_desktop::AppScreen::Workspace,
+        rcr_desktop::AppScreen::Review,
+        rcr_desktop::AppScreen::History,
+    ] {
+        view.update(cx, |v, cx| {
+            v.controller.screen = screen;
+            cx.notify();
+        });
+        cx.run_until_parked();
+    }
+
+    // Exercise keyboard focus/selection/mode/format cycling without panics
+    view.update(cx, |v, cx| {
+        v.controller.screen = rcr_desktop::AppScreen::Workspace;
+        v.controller.move_focus_down();
+        assert_eq!(v.controller.focused_row, 1);
+        v.controller.toggle_focused_selection();
+        assert!(!v.controller.track_rows[1].selected);
+        v.controller.toggle_focused_expanded();
+        assert!(v.controller.track_rows[1].expanded);
+        v.controller.cycle_mode();
+        v.controller.cycle_lossless_format();
         assert!(v.controller.can_eject());
+        cx.notify();
     });
+    cx.run_until_parked();
 }

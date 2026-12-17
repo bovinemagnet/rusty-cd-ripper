@@ -1,6 +1,7 @@
 //! Optical drive simulator, fault injection, capability probes, and platform hardware adapters.
 
 pub mod extractor;
+pub mod linux;
 #[cfg(target_os = "macos")]
 pub mod macos;
 pub mod platform;

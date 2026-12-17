@@ -320,3 +320,157 @@ async fn rate_limiter_enforces_serial_spacing_without_burst() {
     // 3 serial starts spaced by 40ms each => >= 75ms total elapsed (no simultaneous burst!)
     assert!(start.elapsed() >= StdDuration::from_millis(75));
 }
+
+struct ScriptedFetcher {
+    responses: std::sync::Mutex<std::collections::VecDeque<rcr_providers::HttpResponse>>,
+    seen_urls: std::sync::Mutex<Vec<String>>,
+}
+
+impl ScriptedFetcher {
+    fn new(responses: Vec<rcr_providers::HttpResponse>) -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            responses: std::sync::Mutex::new(responses.into()),
+            seen_urls: std::sync::Mutex::new(Vec::new()),
+        })
+    }
+}
+
+impl rcr_providers::HttpFetcher for ScriptedFetcher {
+    fn get<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = Result<rcr_providers::HttpResponse, MusicBrainzError>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            self.seen_urls.lock().unwrap().push(url.to_string());
+            self.responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .ok_or_else(|| MusicBrainzError::Network("no scripted response left".into()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn mock_http_musicbrainz_404_fuzzy_fallback_and_503_retry_never_caches_503_as_absence() {
+    use rcr_providers::HttpResponse;
+    use std::time::Duration as StdDuration;
+    let layout = golden_two_track_layout();
+
+    // Scenario 1: Exact discid -> 404 (cached as absence 1h), fuzzy TOC -> 200 with 1 release
+    let fuzzy_body = r#"{"releases":[{"id":"fuzzy-1","title":"Fuzzy Edition","country":"AU","date":"2020","artist-credit":[{"name":"Test Artist","joinphrase":""}],"media":[{"position":1,"tracks":[{"position":1,"title":"T1"},{"position":2,"title":"T2"}]}]}]}"#;
+    let fetcher1 = ScriptedFetcher::new(vec![
+        HttpResponse {
+            status: 404,
+            retry_after_secs: None,
+            body: "{}".into(),
+        },
+        HttpResponse {
+            status: 200,
+            retry_after_secs: None,
+            body: fuzzy_body.into(),
+        },
+    ]);
+
+    let cache = ProviderCache::open_in_memory().unwrap();
+    let client = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        fetcher1.clone(),
+        false,
+        StdDuration::from_millis(5),
+        StdDuration::from_millis(5),
+    );
+    let outcome = client.lookup_disc(&layout, Some(&cache)).await.unwrap();
+    assert!(outcome.fuzzy_toc_fallback);
+    assert_eq!(outcome.candidates.len(), 1);
+    assert!(!outcome.candidates[0].exact_disc_id_match);
+    assert_eq!(outcome.candidates[0].title, "Fuzzy Edition");
+    {
+        let urls = fetcher1.seen_urls.lock().unwrap();
+        assert_eq!(urls.len(), 2);
+        assert!(urls[1].contains("toc=1+2+1050+150+600"));
+    }
+
+    // Scenario 2: 503 x 4 -> TransientExhausted (3 retries), and NEVER cached as absence (ADR-06)!
+    let fetcher2 = ScriptedFetcher::new(
+        (0..4)
+            .map(|_| HttpResponse {
+                status: 503,
+                retry_after_secs: None,
+                body: "busy".into(),
+            })
+            .collect(),
+    );
+    let cache2 = ProviderCache::open_in_memory().unwrap();
+    let client2 = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        fetcher2,
+        false,
+        StdDuration::from_millis(2),
+        StdDuration::from_millis(2),
+    );
+    let err = client2
+        .lookup_disc(&layout, Some(&cache2))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        MusicBrainzError::TransientExhausted {
+            retries: 3,
+            status: 503
+        }
+    ));
+    let disc_id = rcr_core::musicbrainz_disc_id(&layout).unwrap();
+    assert_eq!(
+        cache2
+            .get(
+                "musicbrainz",
+                &format!("discid:{disc_id}"),
+                Utc::now(),
+                false
+            )
+            .unwrap(),
+        CacheLookup::Miss
+    );
+
+    // Scenario 3: 503 transient recovers on retry 2 -> cached as Fresh Hit!
+    let fetcher3 = ScriptedFetcher::new(vec![
+        HttpResponse {
+            status: 503,
+            retry_after_secs: None,
+            body: "busy".into(),
+        },
+        HttpResponse {
+            status: 200,
+            retry_after_secs: None,
+            body: fuzzy_body.into(),
+        },
+    ]);
+    let client3 = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        fetcher3,
+        false,
+        StdDuration::from_millis(2),
+        StdDuration::from_millis(2),
+    );
+    let ok = client3.lookup_disc(&layout, Some(&cache2)).await.unwrap();
+    assert!(!ok.fuzzy_toc_fallback);
+    assert_eq!(ok.candidates.len(), 1);
+    assert!(matches!(
+        cache2
+            .get(
+                "musicbrainz",
+                &format!("discid:{disc_id}"),
+                Utc::now(),
+                false
+            )
+            .unwrap(),
+        CacheLookup::Fresh(CachedEntryKind::Hit(_))
+    ));
+}

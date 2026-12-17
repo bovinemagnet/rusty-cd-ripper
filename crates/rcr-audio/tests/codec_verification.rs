@@ -283,3 +283,44 @@ fn cue_sheet_generation_and_parser_roundtrip() {
     assert_eq!(parsed[1].file, f2);
     assert_eq!(parsed[1].track_number, 2);
 }
+
+#[test]
+fn streaming_long_track_encodes_and_verifies_in_bounded_chunks_and_80min_byte_math() {
+    // PRD §7 Resources: verify exact 80-minute canonical PCM size (846,720,000 bytes)
+    let eighty_min_frames: u64 = 80 * 60 * 44_100;
+    assert_eq!(
+        rcr_core::ByteCount::from_frames(eighty_min_frames)
+            .unwrap()
+            .0,
+        846_720_000
+    );
+
+    // Stream 60 seconds (2,646,000 frames = 10.58 MiB) in 4096-frame bounded chunks without holding full PCM in memory!
+    let dir = tempdir().unwrap();
+    let total_frames: u64 = 60 * 44_100;
+    let spool_path = dir.path().join("long.pcm");
+    let mut spool = PcmSpool::create(&spool_path, total_frames, true, true).unwrap();
+
+    let chunk_frames: usize = 4096;
+    let mut written: u64 = 0;
+    while written < total_frames {
+        let take = (total_frames - written).min(chunk_frames as u64);
+        let bytes = generate_golden_pcm(written as i64, (written + take) as i64);
+        spool.write_pcm_bytes(&bytes).unwrap();
+        written += take;
+    }
+    let (expected_pcm_sha, _ar) = spool.finalize().unwrap();
+
+    let flac_path = dir.path().join("long.flac");
+    let mut enc: Box<dyn Encoder> =
+        Box::new(FlacEncoder::create(&flac_path, &TrackTags::default()).unwrap());
+    spool
+        .stream_frames(chunk_frames, |frames| enc.write_frames(frames))
+        .unwrap();
+    let staged = enc.finish().unwrap();
+    assert_eq!(staged.total_frames, total_frames);
+
+    let ver = verify_lossless_against_source(&flac_path, &expected_pcm_sha, total_frames).unwrap();
+    assert_eq!(ver.decoded_pcm_sha256, expected_pcm_sha);
+    assert_eq!(ver.decoded_frames, total_frames);
+}

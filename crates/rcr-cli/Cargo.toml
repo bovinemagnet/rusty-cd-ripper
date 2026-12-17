@@ -14,13 +14,16 @@ mp3 = ["rcr-app/mp3"]
 accuraterip-online = ["rcr-app/accuraterip-online"]
 
 [dependencies]
+chrono.workspace = true
 clap.workspace = true
 rcr-app.workspace = true
 rcr-audio.workspace = true
 rcr-core.workspace = true
 rcr-drive.workspace = true
+rcr-providers.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

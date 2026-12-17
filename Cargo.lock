@@ -4543,14 +4543,17 @@ dependencies = [
 name = "rcr-cli"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "clap",
  "rcr-app",
  "rcr-audio",
  "rcr-core",
  "rcr-drive",
+ "rcr-providers",
  "serde",
  "serde_json",
  "tempfile",
+ "tokio",
 ]
 
 [[package]]

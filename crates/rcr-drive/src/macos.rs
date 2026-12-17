@@ -228,6 +228,7 @@ pub fn discover_macos_optical_drives() -> Vec<DiscoveredDrive> {
         .output();
 
     let (drutil_vendor, drutil_product, drutil_rev, drutil_dev) = query_drutil_identity();
+    let usb_bridges = query_macos_usb_bridges();
 
     if let Ok(out) = ioreg_out
         && out.status.success()
@@ -258,6 +259,7 @@ pub fn discover_macos_optical_drives() -> Vec<DiscoveredDrive> {
 
                     let mut profile =
                         unqualified_physical_profile(vendor, model, firmware, Transport::Usb);
+                    profile.key.usb_bridge = usb_bridges.get(&bsd).cloned();
                     profile.caps.max_sectors_per_read = 26;
                     drives.push(DiscoveredDrive {
                         id: format!("macos:{bsd}"),
@@ -273,6 +275,72 @@ pub fn discover_macos_optical_drives() -> Vec<DiscoveredDrive> {
     }
 
     drives
+}
+
+fn query_macos_usb_bridges() -> BTreeMap<String, String> {
+    let Ok(out) = Command::new("ioreg")
+        .args(["-r", "-c", "IOUSBMassStorageInterfaceNub", "-l", "-w0"])
+        .output()
+    else {
+        return BTreeMap::new();
+    };
+    if !out.status.success() {
+        return BTreeMap::new();
+    }
+    parse_usb_bridge_map(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Pure parser mapping whole-disk BSD names (e.g. `disk10`) to USB bridge identity
+/// (`"<Product Name> (vvvv:pppp)"`), deliberately omitting serial numbers (FR-03, PRD §7 Privacy).
+pub fn parse_usb_bridge_map(ioreg_text: &str) -> BTreeMap<String, String> {
+    let mut map = BTreeMap::new();
+    let mut cur_product: Option<String> = None;
+    let mut cur_vid: Option<u32> = None;
+    let mut cur_pid: Option<u32> = None;
+
+    for line in ioreg_text.lines() {
+        if line.starts_with("+-o IOUSBMassStorageInterfaceNub") {
+            cur_product = None;
+            cur_vid = None;
+            cur_pid = None;
+            continue;
+        }
+        if cur_product.is_none()
+            && let Some(prod) = extract_ioreg_string(line, "\"USB Product Name\"")
+        {
+            cur_product = Some(prod);
+        }
+        if cur_vid.is_none()
+            && let Some(v) = extract_ioreg_u32(line, "\"idVendor\"")
+        {
+            cur_vid = Some(v);
+        }
+        if cur_pid.is_none()
+            && let Some(p) = extract_ioreg_u32(line, "\"idProduct\"")
+        {
+            cur_pid = Some(p);
+        }
+        if let Some(bsd) = extract_ioreg_string(line, "\"BSD Name\"")
+            && is_whole_disk_bsd_name(&bsd)
+        {
+            let label = match (&cur_product, cur_vid, cur_pid) {
+                (Some(prod), Some(vid), Some(pid)) => format!("{prod} ({vid:04x}:{pid:04x})"),
+                (Some(prod), _, _) => prod.clone(),
+                (None, Some(vid), Some(pid)) => format!("usb-bridge ({vid:04x}:{pid:04x})"),
+                _ => continue,
+            };
+            map.insert(bsd, label);
+        }
+    }
+    map
+}
+
+fn extract_ioreg_u32(line: &str, key: &str) -> Option<u32> {
+    let idx = line.find(key)?;
+    let after = &line[idx + key.len()..];
+    let eq = after.find('=')?;
+    let val_part = after[eq + 1..].trim();
+    val_part.parse::<u32>().ok()
 }
 
 fn is_whole_disk_bsd_name(name: &str) -> bool {
@@ -675,6 +743,25 @@ mod tests {
             assert_eq!(std::mem::size_of::<DkCdReadIsrc>(), 16);
             assert_eq!(std::mem::size_of::<DkCdReadMcn>(), 16);
         }
+    }
+
+    #[test]
+    fn parses_usb_bridge_without_leaking_serial_number() {
+        let sample = r#"+-o IOUSBMassStorageInterfaceNub  <class IOUSBMassStorageInterfaceNub>
+  |   "idProduct" = 4435
+  |   "USB Product Name" = "Ugreen Storage Device"
+  |   "kUSBSerialNumberString" = "26A1EE834920"
+  |   "idVendor" = 5964
+            |   |   "BSD Name" = "disk10"
+            |     | |   "BSD Name" = "disk10s1"
+"#;
+        let bridges = parse_usb_bridge_map(sample);
+        assert_eq!(
+            bridges.get("disk10").map(String::as_str),
+            Some("Ugreen Storage Device (174c:1153)")
+        );
+        assert!(!bridges.contains_key("disk10s1"));
+        assert!(!bridges["disk10"].contains("26A1EE834920"));
     }
 
     #[test]

@@ -19,6 +19,6 @@ pub use coverart::{
     validate_cover_art_bytes,
 };
 pub use musicbrainz::{
-    DEFAULT_MB_BASE_URL, DEFAULT_USER_AGENT, LookupOutcome, MusicBrainzClient, MusicBrainzError,
-    SerialRateLimiter, parse_discid_response,
+    DEFAULT_MB_BASE_URL, DEFAULT_USER_AGENT, HttpFetcher, HttpResponse, LookupOutcome,
+    MusicBrainzClient, MusicBrainzError, ReqwestFetcher, SerialRateLimiter, parse_discid_response,
 };
