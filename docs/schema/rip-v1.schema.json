@@ -1,0 +1,199 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://rusty-cd-ripper.local/schema/rip-v1.schema.json",
+  "title": "Rusty CD Ripper Manifest v1",
+  "type": "object",
+  "required": [
+    "schemaVersion",
+    "jobId",
+    "createdUtc",
+    "application",
+    "drive",
+    "disc",
+    "settings",
+    "selection",
+    "complete",
+    "tracks",
+    "warnings"
+  ],
+  "properties": {
+    "schemaVersion": {
+      "type": "string",
+      "pattern": "^1\\.[0-9]+$"
+    },
+    "jobId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "createdUtc": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "application": {
+      "type": "object",
+      "required": ["name", "version", "policyVersion"],
+      "properties": {
+        "name": { "type": "string" },
+        "version": { "type": "string" },
+        "policyVersion": { "type": "string" },
+        "backends": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        }
+      }
+    },
+    "drive": {
+      "type": "object",
+      "required": ["vendor", "model", "firmware", "transport", "offsetFrames", "offsetSource", "qualifiedForSecure"],
+      "properties": {
+        "vendor": { "type": "string" },
+        "model": { "type": "string" },
+        "firmware": { "type": "string" },
+        "transport": { "type": "string" },
+        "usbBridge": { "type": ["string", "null"] },
+        "offsetFrames": { "type": ["integer", "null"] },
+        "offsetUnits": { "type": "string", "const": "stereo_sample_frames" },
+        "offsetSource": { "type": "string" },
+        "cachePolicy": { "type": "string" },
+        "qualifiedForSecure": { "type": "boolean" }
+      }
+    },
+    "disc": {
+      "type": "object",
+      "required": ["rawToc", "audioLeadOutLba", "musicBrainzDiscId"],
+      "properties": {
+        "rawToc": { "type": "object" },
+        "audioLeadOutLba": { "type": "integer", "minimum": 0 },
+        "musicBrainzDiscId": { "type": "string" },
+        "accurateRipDiscId": { "type": ["string", "null"] },
+        "releaseMbid": { "type": ["string", "null"] },
+        "mediumPosition": { "type": ["integer", "null"] },
+        "catalogNumber": { "type": ["string", "null"] },
+        "barcode": { "type": ["string", "null"] }
+      }
+    },
+    "settings": {
+      "type": "object",
+      "required": ["mode", "requestedTargets"],
+      "properties": {
+        "mode": { "type": "string", "enum": ["secure", "burst", "test_and_copy"] },
+        "requestedTargets": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "offline": { "type": "boolean" }
+      }
+    },
+    "selection": {
+      "type": "object",
+      "required": ["selectedTracks", "omittedTracks", "fullDisc"],
+      "properties": {
+        "selectedTracks": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 99 }
+        },
+        "omittedTracks": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1, "maximum": 99 }
+        },
+        "fullDisc": { "type": "boolean" }
+      }
+    },
+    "complete": { "type": "boolean" },
+    "completeLosslessArchive": { "type": "boolean" },
+    "tracks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["number", "startLba", "endLbaExclusive", "frames", "extraction", "accurateRip", "artifacts"],
+        "properties": {
+          "number": { "type": "integer", "minimum": 1, "maximum": 99 },
+          "startLba": { "type": "integer" },
+          "endLbaExclusive": { "type": "integer" },
+          "frames": { "type": "integer", "minimum": 0 },
+          "pcmSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+          "extraction": {
+            "type": "object",
+            "required": ["mode", "result", "minIndependentReads", "retries", "unresolved", "recovered"],
+            "properties": {
+              "mode": { "type": "string", "enum": ["secure", "burst", "test_and_copy"] },
+              "result": {
+                "type": "string",
+                "enum": [
+                  "secure_local",
+                  "recovered_local",
+                  "repeated_unconfirmed",
+                  "burst",
+                  "unresolved",
+                  "interrupted",
+                  "cancelled"
+                ]
+              },
+              "minIndependentReads": { "type": "integer", "minimum": 0 },
+              "retries": { "type": "integer", "minimum": 0 },
+              "unresolved": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/problemRange" }
+              },
+              "recovered": {
+                "type": "array",
+                "items": { "$ref": "#/$defs/problemRange" }
+              }
+            }
+          },
+          "accurateRip": {
+            "type": "object",
+            "required": ["status", "reason", "v1", "v2", "confidence"],
+            "properties": {
+              "status": {
+                "type": "string",
+                "enum": ["verified", "mismatch", "not_found", "not_checked"]
+              },
+              "reason": { "type": "string" },
+              "v1": { "type": ["string", "null"], "pattern": "^[0-9A-F]{8}$" },
+              "v2": { "type": ["string", "null"], "pattern": "^[0-9A-F]{8}$" },
+              "confidence": { "type": ["integer", "null"], "minimum": 0 }
+            }
+          },
+          "artifacts": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/artifact" }
+          }
+        }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    },
+    "reverifications": {
+      "type": "array",
+      "items": { "type": "object" }
+    }
+  },
+  "$defs": {
+    "problemRange": {
+      "type": "object",
+      "required": ["startLba", "endLbaExclusive", "cause", "attempts", "outcome"],
+      "properties": {
+        "startLba": { "type": "integer" },
+        "endLbaExclusive": { "type": "integer" },
+        "cause": { "type": "string" },
+        "attempts": { "type": "integer", "minimum": 0 },
+        "outcome": { "type": "string", "enum": ["recovered", "unresolved"] }
+      }
+    },
+    "artifact": {
+      "type": "object",
+      "required": ["relativePath", "codec", "byteLength", "fileSha256", "validationOutcome"],
+      "properties": {
+        "relativePath": { "type": "string", "minLength": 1 },
+        "codec": { "type": "string" },
+        "byteLength": { "type": "integer", "minimum": 0 },
+        "fileSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "decodedPcmSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+        "validationOutcome": { "type": "string", "enum": ["file_checked", "file_failed"] }
+      }
+    }
+  }
+}

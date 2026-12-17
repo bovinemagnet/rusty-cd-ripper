@@ -1,0 +1,16 @@
+{
+  "schemaVersion": "2.0",
+  "jobId": "bad-major",
+  "createdUtc": "2026-12-17T06:00:00Z",
+  "application": { "name": "Rusty CD Ripper", "version": "0.1.0", "policyVersion": "secure-v1" },
+  "drive": {
+    "vendor": "RCR", "model": "Sim", "firmware": "1.0", "transport": "virtual",
+    "offsetFrames": 0, "offsetSource": "measured_zero", "qualifiedForSecure": true
+  },
+  "disc": { "rawToc": {}, "audioLeadOutLba": 900, "musicBrainzDiscId": "x" },
+  "settings": { "mode": "secure", "requestedTargets": ["flac"] },
+  "selection": { "selectedTracks": [1], "omittedTracks": [], "fullDisc": true },
+  "complete": true,
+  "tracks": [],
+  "warnings": []
+}

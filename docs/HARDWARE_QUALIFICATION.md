@@ -1,0 +1,37 @@
+# Hardware Qualification & Support Matrix
+
+Date: 17 December 2026
+
+Per the PRD (§7 Stop Conditions and §2 Release Boundaries), **compilation alone never establishes physical drive support**. Every untested physical hardware target is explicitly recorded below as **untested** and defaults to an unqualified profile until calibrated on real optical hardware.
+
+## Verified Software & Synthetic Matrix (Passed)
+
+- **Host runner tested**: macOS 27.2.0 (`Darwin arm64`, Apple Silicon), Rust `1.100.1`
+- **Synthetic §5 golden fixture**: Exact byte-for-byte SHA-256 verification on Track 1 (`c189a872...`), Track 2 (`43fdd782...`), and concatenated stream (`1c346d94...`).
+- **Signed offset correction**: Tested for `k ∈ {-589, -588, -587, -6, -1, +1, +6, +587, +588, +589}` with guards (canonical hashes restored) and without guards (missing edges explicitly blocked without silent padding).
+- **Fault & cache qualification matrix**:
+  - Cached corrupt repeats never earn independent votes; unqualified cache stays `Repeated, unconfirmed`.
+  - Validated eviction reads disjoint permitted audio > `cache_bound + margin` and recovers cleanly.
+  - 1 corrupt sector + 3 independent clean reads -> `Recovered locally` with canonical digest restored.
+  - Alternating bytes -> budget exhausted (12 attempts) -> `Unresolved`, publication blocked.
+  - C2-only alerts, short transfers, hidden retries, media changes, disconnects, cancellations -> no false secure claims.
+  - Systematic corruption on qualified simulated drive -> `Secure locally` + external `AccurateRip mismatch` simultaneously surfaced as review required.
+- **Audio verification**: WAV (`hound`) and streaming FLAC (`rcr-audio::flac`) independently decoded via `symphonia` and cross-checked with `/opt/homebrew/bin/flac -t -s`. Optional MP3 (`V0`, `V2`, `320`) encoded from verified FLAC via `lame` with ID3v2.4 tags and verified via `symphonia`.
+- **Crash recovery**: Deterministic crash injection at `AfterTempWrite`, `AfterTempSync`, `AfterFileCommit`, and `BeforeManifestPublish` reconciled idempotently by SHA-256 on restart.
+- **CLI & Desktop parity**: Identical normalized Manifest v1 output verified between `rcr-cli` and `rcr-desktop` controller.
+
+## Physical Optical Hardware Matrix
+
+| Platform | Interface | Drive Model & Firmware | Status | Notes |
+|---|---|---|---|---|
+| macOS 27.2.0 (`arm64`, Apple Silicon) | External USB (`/dev/rdisk10`, `DKIOCCDREAD` / `DKIOCCDREADTOC`) | **ASUS BW-16D1HT** (FW `1.01`) | **Partially tested (Burst / TOC / Readback verified; Secure qualification pending offset & cache calibration)** | Non-root user (`cr--r----- paul operator`). Discovered via `rcr drives`, inspected 10-track pressed audio CD (*Cosmic Thing*, MusicBrainz Disc ID `Uil9P0azj8TVzCY.42r8CnCy0sA-`, lead-out LBA `212857`), matching `cd-paranoia -Q` sector-for-sector. Track 1 (`17512` sectors / `41,188,224` bytes) ripped to FLAC via `rcr` and independently decoded with reference `flac -t` / `flac -d`: **bit-for-bit identical PCM SHA-256** (`6277c47673b37046c85f39c13d5efae45bf4a989d6ba95c202198a6b7a283ba5`) vs. `cd-paranoia -w 1` (libcdio 2.4.0), and passed `rcr verify --offline`. Per ADR-03 stop conditions, `qualifiedForSecure` remains `false` until drive offset, accurate stream, and cache eviction are formally calibrated. No commercial audio retained in repository. |
+| Linux (incl. Garuda) | SATA / USB (`SG_IO` MMC `READ CD`) | *Pending physical drive 1 (internal)* | **Untested on hardware** | MMC CDB builder & sense decoder unit-tested; requires physical drive testing & permission audit. |
+| Linux (incl. Garuda) | USB bridge (`SG_IO`) | *Pending physical drive 2 (USB)* | **Untested on hardware** | Requires USB bridge ID detection, unplug test, and calibration. |
+| Windows | SATA / USB (`IOCTL_CDROM_RAW_READ`) | *Pending Windows runner + drive* | **Untested on hardware** | Requires Windows CI runner + physical hardware protocol. |
+
+## Stop Conditions Enforced in Code
+
+- Cached retries and hidden backend retries are **never** counted as independent votes (`classify_independence`).
+- Missing leading/trailing samples due to drive offset without guard overread **never** receive silent zero-padding (`check_track_edges` blocks the track as `Unresolved`).
+- Corrupted, swapped-channel, truncated, or wrong-sample-rate files **never** pass lossless validation (`verify_lossless_against_source`).
+- Physical system drives discovered without calibration start **unqualified** and visibly downgrade confidence.

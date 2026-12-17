@@ -1,0 +1,597 @@
+use crate::cache::{CacheLookup, CachedEntryKind, ProviderCache};
+use chrono::Utc;
+use rcr_core::{
+    AlbumMetadata, ArtistCredit, DiscLayout, EditableField, ReleaseCandidate, TrackMetadata,
+    TrackNumber, format_artist_credits, musicbrainz_disc_id, musicbrainz_toc_param,
+};
+use reqwest::StatusCode;
+use serde::Deserialize;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use thiserror::Error;
+use tokio::sync::Mutex;
+
+pub const DEFAULT_MB_BASE_URL: &str = "https://musicbrainz.org/ws/2";
+pub const DEFAULT_USER_AGENT: &str =
+    "RustyCdRipper/0.1.0 (https://github.com/rusty-cd-ripper/rusty-cd-ripper)";
+
+#[derive(Debug, Error)]
+pub enum MusicBrainzError {
+    #[error("offline mode enabled: network lookup suppressed")]
+    OfflineMode,
+    #[error("HTTP/network error: {0}")]
+    Network(String),
+    #[error("rate-limited or service unavailable after {retries} retries (HTTP {status})")]
+    TransientExhausted { retries: u32, status: u16 },
+    #[error("failed to parse MusicBrainz JSON response: {0}")]
+    Parse(String),
+    #[error("unit error: {0}")]
+    Unit(#[from] rcr_core::UnitError),
+    #[error("cache error: {0}")]
+    Cache(#[from] crate::cache::CacheError),
+}
+
+/// Shared serial queue enforcing >= `min_interval` between MusicBrainz request starts
+/// with NO burst after idle (ADR-06).
+#[derive(Clone)]
+pub struct SerialRateLimiter {
+    min_interval: Duration,
+    last_start: Arc<Mutex<Option<Instant>>>,
+}
+
+impl SerialRateLimiter {
+    pub fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last_start: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub async fn acquire(&self) {
+        let mut guard = self.last_start.lock().await;
+        if let Some(prev) = *guard {
+            let elapsed = prev.elapsed();
+            if elapsed < self.min_interval {
+                tokio::time::sleep(self.min_interval - elapsed).await;
+            }
+        }
+        *guard = Some(Instant::now());
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct LookupOutcome {
+    pub candidates: Vec<ReleaseCandidate>,
+    pub from_cache: bool,
+    pub stale_offline: bool,
+    pub fuzzy_toc_fallback: bool,
+    /// True when multiple candidates exist and the user MUST explicitly select one (FR-10).
+    pub requires_user_selection: bool,
+}
+
+pub struct MusicBrainzClient {
+    base_url: String,
+    http: reqwest::Client,
+    limiter: SerialRateLimiter,
+    offline: bool,
+    max_retries: u32,
+    base_backoff: Duration,
+}
+
+impl MusicBrainzClient {
+    pub fn new(base_url: impl Into<String>, offline: bool) -> Result<Self, MusicBrainzError> {
+        Self::with_timing(
+            base_url,
+            offline,
+            Duration::from_secs(1),
+            Duration::from_millis(250),
+        )
+    }
+
+    pub fn with_timing(
+        base_url: impl Into<String>,
+        offline: bool,
+        min_request_interval: Duration,
+        base_backoff: Duration,
+    ) -> Result<Self, MusicBrainzError> {
+        let http = reqwest::Client::builder()
+            .user_agent(DEFAULT_USER_AGENT)
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+        Ok(Self {
+            base_url: base_url.into().trim_end_matches('/').to_string(),
+            http,
+            limiter: SerialRateLimiter::new(min_request_interval),
+            offline,
+            max_retries: 3,
+            base_backoff,
+        })
+    }
+
+    /// Look up releases for a physical disc layout (exact Disc ID first, then fuzzy TOC fallback, ADR-06).
+    /// Never silently selects between multiple candidates (FR-10).
+    /// Never makes network connections in offline mode (PRD §7 Privacy).
+    pub async fn lookup_disc(
+        &self,
+        layout: &DiscLayout,
+        cache: Option<&ProviderCache>,
+    ) -> Result<LookupOutcome, MusicBrainzError> {
+        let disc_id = musicbrainz_disc_id(layout)?;
+        let toc_param = musicbrainz_toc_param(layout)?;
+        let cache_key = format!("discid:{disc_id}");
+        let now = Utc::now();
+
+        if let Some(c) = cache {
+            match c.get("musicbrainz", &cache_key, now, self.offline)? {
+                CacheLookup::Fresh(CachedEntryKind::Hit(json)) => {
+                    let parsed = parse_discid_response(&json, layout, true)?;
+                    return Ok(LookupOutcome {
+                        requires_user_selection: parsed.len() > 1,
+                        candidates: parsed,
+                        from_cache: true,
+                        stale_offline: false,
+                        fuzzy_toc_fallback: false,
+                    });
+                }
+                CacheLookup::StaleOffline(CachedEntryKind::Hit(json)) => {
+                    let parsed = parse_discid_response(&json, layout, true)?;
+                    return Ok(LookupOutcome {
+                        requires_user_selection: parsed.len() > 1,
+                        candidates: parsed,
+                        from_cache: true,
+                        stale_offline: true,
+                        fuzzy_toc_fallback: false,
+                    });
+                }
+                CacheLookup::Fresh(CachedEntryKind::Absence) => {
+                    if self.offline {
+                        return Ok(LookupOutcome {
+                            candidates: Vec::new(),
+                            from_cache: true,
+                            stale_offline: false,
+                            fuzzy_toc_fallback: false,
+                            requires_user_selection: false,
+                        });
+                    }
+                }
+                CacheLookup::StaleOffline(CachedEntryKind::Absence) => {
+                    return Ok(LookupOutcome {
+                        candidates: Vec::new(),
+                        from_cache: true,
+                        stale_offline: true,
+                        fuzzy_toc_fallback: false,
+                        requires_user_selection: false,
+                    });
+                }
+                CacheLookup::Miss => {}
+            }
+        }
+
+        if self.offline {
+            return Err(MusicBrainzError::OfflineMode);
+        }
+
+        let exact_url = format!(
+            "{}/discid/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups",
+            self.base_url, disc_id
+        );
+        match self.get_with_retry(&exact_url).await? {
+            Some(body) => {
+                if let Some(c) = cache {
+                    let _ = c.put_hit("musicbrainz", &cache_key, &body, Utc::now());
+                }
+                let candidates = parse_discid_response(&body, layout, true)?;
+                Ok(LookupOutcome {
+                    requires_user_selection: candidates.len() > 1,
+                    candidates,
+                    from_cache: false,
+                    stale_offline: false,
+                    fuzzy_toc_fallback: false,
+                })
+            }
+            None => {
+                // Exact disc ID returned 404 -> cache absence (1h TTL) and try fuzzy TOC lookup!
+                if let Some(c) = cache {
+                    let _ = c.put_absence("musicbrainz", &cache_key, Utc::now());
+                }
+                let encoded_toc = toc_param.replace(' ', "+");
+                let fuzzy_url = format!(
+                    "{}/discid/{}?toc={}&fmt=json&inc=recordings+artist-credits+labels+release-groups",
+                    self.base_url, disc_id, encoded_toc
+                );
+                match self.get_with_retry(&fuzzy_url).await? {
+                    Some(body) => {
+                        let candidates = parse_discid_response(&body, layout, false)?;
+                        Ok(LookupOutcome {
+                            requires_user_selection: candidates.len() > 1,
+                            candidates,
+                            from_cache: false,
+                            stale_offline: false,
+                            fuzzy_toc_fallback: true,
+                        })
+                    }
+                    None => Ok(LookupOutcome {
+                        candidates: Vec::new(),
+                        from_cache: false,
+                        stale_offline: false,
+                        fuzzy_toc_fallback: true,
+                        requires_user_selection: false,
+                    }),
+                }
+            }
+        }
+    }
+
+    /// Search releases by barcode or free-text artist/title (FR-10).
+    pub async fn search_releases(
+        &self,
+        query: &str,
+        layout: &DiscLayout,
+    ) -> Result<LookupOutcome, MusicBrainzError> {
+        if self.offline {
+            return Err(MusicBrainzError::OfflineMode);
+        }
+        let encoded = url_encode_simple(query);
+        let url = format!(
+            "{}/release/?query={encoded}&fmt=json&limit=10",
+            self.base_url
+        );
+        match self.get_with_retry(&url).await? {
+            Some(body) => {
+                let candidates = parse_discid_response(&body, layout, false)?;
+                Ok(LookupOutcome {
+                    requires_user_selection: candidates.len() > 1,
+                    candidates,
+                    from_cache: false,
+                    stale_offline: false,
+                    fuzzy_toc_fallback: false,
+                })
+            }
+            None => Ok(LookupOutcome {
+                candidates: Vec::new(),
+                from_cache: false,
+                stale_offline: false,
+                fuzzy_toc_fallback: false,
+                requires_user_selection: false,
+            }),
+        }
+    }
+
+    async fn get_with_retry(&self, url: &str) -> Result<Option<String>, MusicBrainzError> {
+        let mut attempts = 0u32;
+        loop {
+            self.limiter.acquire().await;
+            let resp = self
+                .http
+                .get(url)
+                .send()
+                .await
+                .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+
+            let status = resp.status();
+            if status == StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if status.is_success() {
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+                return Ok(Some(text));
+            }
+
+            if (status == StatusCode::TOO_MANY_REQUESTS
+                || status == StatusCode::SERVICE_UNAVAILABLE)
+                && attempts < self.max_retries
+            {
+                attempts += 1;
+                let retry_after = resp
+                    .headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map(Duration::from_secs);
+
+                let backoff = retry_after
+                    .unwrap_or_else(|| self.base_backoff.saturating_mul(1u32 << attempts.min(4)));
+                tokio::time::sleep(backoff.min(Duration::from_secs(5))).await;
+                continue;
+            }
+
+            if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE
+            {
+                return Err(MusicBrainzError::TransientExhausted {
+                    retries: attempts,
+                    status: status.as_u16(),
+                });
+            }
+
+            return Err(MusicBrainzError::Network(format!(
+                "unexpected HTTP status {status}"
+            )));
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct MbDiscResponse {
+    #[serde(default)]
+    releases: Vec<MbRelease>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRelease {
+    id: String,
+    title: String,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    date: Option<String>,
+    #[serde(default)]
+    barcode: Option<String>,
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<MbArtistCredit>,
+    #[serde(default, rename = "label-info")]
+    label_info: Vec<MbLabelInfo>,
+    #[serde(default, rename = "release-group")]
+    release_group: Option<MbReleaseGroup>,
+    #[serde(default)]
+    media: Vec<MbMedium>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbArtistCredit {
+    name: String,
+    #[serde(default)]
+    joinphrase: String,
+    #[serde(default)]
+    artist: Option<MbArtist>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbArtist {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbLabelInfo {
+    #[serde(default, rename = "catalog-number")]
+    catalog_number: Option<String>,
+    #[serde(default)]
+    label: Option<MbLabel>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbLabel {
+    name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbReleaseGroup {
+    #[serde(default, rename = "first-release-date")]
+    first_release_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbMedium {
+    #[serde(default = "default_one")]
+    position: u16,
+    #[serde(default)]
+    tracks: Vec<MbTrack>,
+}
+
+fn default_one() -> u16 {
+    1
+}
+
+#[derive(Debug, Deserialize)]
+struct MbTrack {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    position: u8,
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    length: Option<u64>,
+    #[serde(default, rename = "artist-credit")]
+    artist_credit: Vec<MbArtistCredit>,
+    #[serde(default)]
+    recording: Option<MbRecording>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRecording {
+    id: String,
+    #[serde(default)]
+    isrcs: Vec<String>,
+}
+
+fn map_credits(raw: &[MbArtistCredit]) -> Vec<ArtistCredit> {
+    raw.iter()
+        .map(|c| ArtistCredit {
+            name: c.name.clone(),
+            join_phrase: c.joinphrase.clone(),
+            artist_mbid: c.artist.as_ref().map(|a| a.id.clone()),
+        })
+        .collect()
+}
+
+pub fn parse_discid_response(
+    json: &str,
+    layout: &DiscLayout,
+    exact_disc_id_match: bool,
+) -> Result<Vec<ReleaseCandidate>, MusicBrainzError> {
+    let resp: MbDiscResponse =
+        serde_json::from_str(json).map_err(|e| MusicBrainzError::Parse(e.to_string()))?;
+
+    let mut out = Vec::new();
+    let physical_track_count = layout.audio_tracks.len();
+
+    for rel in resp.releases {
+        let album_credits = map_credits(&rel.artist_credit);
+        let album_artist_str = if album_credits.is_empty() {
+            "Unknown Artist".to_string()
+        } else {
+            format_artist_credits(&album_credits)
+        };
+        let is_compilation = album_artist_str.eq_ignore_ascii_case("Various Artists");
+        let label = rel
+            .label_info
+            .first()
+            .and_then(|l| l.label.as_ref())
+            .map(|l| l.name.clone());
+        let catalog_number = rel
+            .label_info
+            .first()
+            .and_then(|l| l.catalog_number.clone());
+        let original_date = rel
+            .release_group
+            .as_ref()
+            .and_then(|rg| rg.first_release_date.clone())
+            .unwrap_or_default();
+        let medium_count = rel.media.len().max(1) as u16;
+
+        let media_list: Vec<&MbMedium> = if rel.media.is_empty() {
+            Vec::new()
+        } else {
+            rel.media.iter().collect()
+        };
+
+        if media_list.is_empty() {
+            let track_nums: Vec<TrackNumber> =
+                layout.audio_tracks.iter().map(|t| t.number).collect();
+            let mut meta = AlbumMetadata::fallback(&rel.id, &track_nums);
+            meta.album = EditableField::from_provider(&rel.title);
+            meta.album_artist = EditableField::from_provider(&album_artist_str);
+            meta.album_artist_credits = album_credits;
+            meta.release_date = EditableField::from_provider(rel.date.clone().unwrap_or_default());
+            meta.original_date = EditableField::from_provider(original_date);
+            meta.is_compilation = is_compilation;
+            meta.country = rel.country.clone();
+            meta.catalog_number = catalog_number.clone();
+            meta.barcode = rel.barcode.clone();
+            meta.label = label.clone();
+            meta.release_mbid = Some(rel.id.clone());
+
+            out.push(ReleaseCandidate {
+                release_mbid: rel.id,
+                title: rel.title,
+                artist: album_artist_str,
+                country: rel.country,
+                date: rel.date,
+                catalog_number,
+                barcode: rel.barcode,
+                label,
+                medium_position: 1,
+                medium_count,
+                track_count: 0,
+                exact_disc_id_match,
+                max_duration_diff_ms: None,
+                missing_tracks: track_nums.iter().map(|t| t.get()).collect(),
+                metadata: meta,
+            });
+            continue;
+        }
+
+        for med in media_list {
+            let mut tracks_meta = Vec::with_capacity(physical_track_count);
+            let mut missing_tracks = Vec::new();
+            let mut max_diff_ms: Option<i64> = None;
+
+            for phys in &layout.audio_tracks {
+                let phys_ms = (phys.frames * 1000) / 44_100;
+                if let Some(mb_t) = med.tracks.iter().find(|t| t.position == phys.number.get()) {
+                    if let Some(len_ms) = mb_t.length {
+                        let diff = (len_ms as i64 - phys_ms as i64).abs();
+                        max_diff_ms = Some(max_diff_ms.map_or(diff, |cur| cur.max(diff)));
+                    }
+                    let t_credits = map_credits(&mb_t.artist_credit);
+                    let t_artist = if t_credits.is_empty() {
+                        album_artist_str.clone()
+                    } else {
+                        format_artist_credits(&t_credits)
+                    };
+                    let isrc = mb_t
+                        .recording
+                        .as_ref()
+                        .and_then(|r| r.isrcs.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    tracks_meta.push(TrackMetadata {
+                        number: phys.number,
+                        title: EditableField::from_provider(&mb_t.title),
+                        artist: EditableField::from_provider(&t_artist),
+                        artist_credits: t_credits,
+                        composer: EditableField::default(),
+                        isrc: EditableField::from_provider(isrc),
+                        release_track_mbid: mb_t.id.clone(),
+                        recording_mbid: mb_t.recording.as_ref().map(|r| r.id.clone()),
+                    });
+                } else {
+                    missing_tracks.push(phys.number.get());
+                    tracks_meta.push(TrackMetadata::fallback(phys.number, &rel.id));
+                }
+            }
+
+            let meta = AlbumMetadata {
+                album: EditableField::from_provider(&rel.title),
+                album_artist: EditableField::from_provider(&album_artist_str),
+                album_artist_credits: album_credits.clone(),
+                release_date: EditableField::from_provider(rel.date.clone().unwrap_or_default()),
+                original_date: EditableField::from_provider(&original_date),
+                genre: EditableField::default(),
+                disc_number: med.position.max(1),
+                disc_total: medium_count,
+                is_compilation: is_compilation
+                    || tracks_meta
+                        .iter()
+                        .any(|t| t.artist.value != album_artist_str),
+                edition_suffix: None,
+                country: rel.country.clone(),
+                catalog_number: catalog_number.clone(),
+                barcode: rel.barcode.clone(),
+                label: label.clone(),
+                release_mbid: Some(rel.id.clone()),
+                medium_position: Some(med.position),
+                tracks: tracks_meta,
+                cover_art: None,
+            };
+
+            out.push(ReleaseCandidate {
+                release_mbid: rel.id.clone(),
+                title: rel.title.clone(),
+                artist: album_artist_str.clone(),
+                country: rel.country.clone(),
+                date: rel.date.clone(),
+                catalog_number: catalog_number.clone(),
+                barcode: rel.barcode.clone(),
+                label: label.clone(),
+                medium_position: med.position,
+                medium_count,
+                track_count: med.tracks.len(),
+                exact_disc_id_match,
+                max_duration_diff_ms: max_diff_ms,
+                missing_tracks,
+                metadata: meta,
+            });
+        }
+    }
+
+    Ok(out)
+}
+
+fn url_encode_simple(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => out.push_str(&format!("%{other:02X}")),
+        }
+    }
+    out
+}

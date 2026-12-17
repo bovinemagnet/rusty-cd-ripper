@@ -1,0 +1,196 @@
+use rcr_app::Journal;
+use rcr_core::{
+    AlbumMetadata, EditableField, GOLDEN_TRACK1_SHA256, GOLDEN_TRACK2_SHA256, ReleaseCandidate,
+    RipManifestV1, TrackNumber,
+};
+use rcr_desktop::{DesktopController, ThemeMode};
+use rcr_drive::{FaultKind, FixtureConfig, ScriptedFault, SimulatedDrive};
+use std::path::PathBuf;
+use tempfile::tempdir;
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn desktop_and_cli_produce_identical_normalized_evidence_on_golden_fixture() {
+    // FR-17: Same synthetic input produces identical evidence in both clients after removing run-specific fields!
+    let dir_desktop = tempdir().unwrap();
+    let dir_cli = tempdir().unwrap();
+
+    let fixture_path = repo_root().join("fixtures/two-track.json");
+
+    // 1. Desktop controller run
+    let mut ctrl = DesktopController::new(
+        Journal::open_in_memory().unwrap(),
+        dir_desktop.path().to_path_buf(),
+    );
+    let mut sim_desktop = ctrl.load_fixture_file(&fixture_path).unwrap();
+    let desktop_manifest = ctrl
+        .run_extraction(&mut sim_desktop, true)
+        .unwrap()
+        .manifest
+        .normalized_for_parity();
+
+    // 2. Direct shared RipService run matching CLI `rcr simulate --fixture ... --offline --json`
+    let raw = std::fs::read_to_string(&fixture_path).unwrap();
+    let cfg: FixtureConfig = serde_json::from_str(&raw).unwrap();
+    let mut sim_cli = SimulatedDrive::from_fixture(format!("sim:{}", cfg.name), cfg);
+    let cli_service = rcr_app::RipService::new(Journal::open_in_memory().unwrap());
+    let mut cli_req = rcr_app::RipRequest::default_secure_flac(dir_cli.path().to_path_buf());
+    cli_req.dry_run_no_publish = true;
+    let cli_manifest = cli_service
+        .run_rip(
+            &mut sim_cli,
+            &cli_req,
+            &rcr_drive::ExtractionControl::default(),
+            None,
+        )
+        .unwrap()
+        .manifest
+        .normalized_for_parity();
+
+    assert_eq!(desktop_manifest, cli_manifest);
+    assert_eq!(
+        desktop_manifest.tracks[0].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK1_SHA256)
+    );
+    assert_eq!(
+        desktop_manifest.tracks[1].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK2_SHA256)
+    );
+}
+
+#[test]
+fn desktop_workspace_preserves_edits_undo_separate_badges_and_problem_timeline() {
+    let dir = tempdir().unwrap();
+    let mut ctrl =
+        DesktopController::new(Journal::open_in_memory().unwrap(), dir.path().to_path_buf());
+
+    let cfg = FixtureConfig {
+        name: "scratched".into(),
+        faults: vec![
+            ScriptedFault {
+                lba: rcr_core::Lba(20),
+                fault: FaultKind::CorruptByte {
+                    attempt: Some(1),
+                    byte_offset: 0,
+                    xor_mask: 0xAA,
+                },
+            },
+            ScriptedFault {
+                lba: rcr_core::Lba(460),
+                fault: FaultKind::AlternatingBytes {
+                    xor_a: 0x0F,
+                    xor_b: 0xF0,
+                },
+            },
+        ],
+        ..FixtureConfig::default()
+    };
+    let mut sim = SimulatedDrive::from_fixture("sim:scratched", cfg);
+    ctrl.load_drive(&mut sim).unwrap();
+
+    // Edit album & track titles -> undo -> edit again -> preview another release preserves locked edits!
+    ctrl.edit_album_title("Collector Vault Vol. 1");
+    ctrl.edit_track_title(TrackNumber::new(1).unwrap(), "Custom Track One");
+    assert!(!ctrl.request_discard_edits(false));
+    assert!(ctrl.pending_discard_confirmation);
+
+    let t1 = TrackNumber::new(1).unwrap();
+    let t2 = TrackNumber::new(2).unwrap();
+    let mut cand_meta = AlbumMetadata::fallback("d", &[t1, t2]);
+    cand_meta.album = EditableField::from_provider("Provider Album Name");
+    cand_meta.tracks[0].title = EditableField::from_provider("Provider Title 1");
+    cand_meta.tracks[1].title = EditableField::from_provider("Provider Title 2");
+    let candidate = ReleaseCandidate {
+        release_mbid: "mbid-1".into(),
+        title: "Provider Album Name".into(),
+        artist: "Artist".into(),
+        country: Some("US".into()),
+        date: Some("2001".into()),
+        catalog_number: None,
+        barcode: None,
+        label: None,
+        medium_position: 1,
+        medium_count: 1,
+        track_count: 2,
+        exact_disc_id_match: true,
+        max_duration_diff_ms: Some(0),
+        missing_tracks: Vec::new(),
+        metadata: cand_meta,
+    };
+
+    ctrl.preview_release_candidate(&candidate);
+    // Locked manual edit survived candidate preview; unlocked Track 2 updated!
+    assert_eq!(
+        ctrl.metadata.as_ref().unwrap().album.value,
+        "Collector Vault Vol. 1"
+    );
+    assert_eq!(ctrl.track_rows[0].title, "Custom Track One");
+    assert_eq!(ctrl.track_rows[1].title, "Provider Title 2");
+
+    // Theme toggle works (accessibility light & dark)
+    assert_eq!(ctrl.theme, ThemeMode::Dark);
+    ctrl.toggle_theme();
+    assert_eq!(ctrl.theme, ThemeMode::Light);
+
+    // Output preview reflects editable naming & metadata
+    let preview = ctrl.output_preview_paths();
+    assert_eq!(preview.len(), 2);
+    assert!(preview[0].contains("Custom Track One.flac"));
+
+    // Run extraction: Track 1 recovers locally, Track 2 is unresolved & NOT published!
+    let outcome = ctrl.run_extraction(&mut sim, false).unwrap();
+    let manifest: RipManifestV1 = outcome.manifest.clone();
+    assert!(!manifest.complete_lossless_archive);
+    assert_eq!(ctrl.track_rows[0].extraction_badge, "Recovered locally");
+    assert_eq!(ctrl.track_rows[0].file_check_badge, "File checked");
+    assert_eq!(ctrl.track_rows[1].extraction_badge, "Unresolved");
+    assert_eq!(ctrl.track_rows[1].file_check_badge, "Not published");
+
+    // Problem timeline text lists both recovered and unresolved regions with track time & LBA
+    let t1_details = ctrl.track_rows[0].problem_details_text();
+    assert!(
+        t1_details
+            .iter()
+            .any(|l| l.contains("[RECOVERED]") && l.contains("LBA 20..21"))
+    );
+    let t2_details = ctrl.track_rows[1].problem_details_text();
+    assert!(
+        t2_details
+            .iter()
+            .any(|l| l.contains("[UNRESOLVED]") && l.contains("LBA 460..461"))
+    );
+
+    // Affected tracks for retry lists ONLY Track 2!
+    assert_eq!(
+        ctrl.affected_tracks_for_retry(),
+        vec![TrackNumber::new(2).unwrap()]
+    );
+
+    // Undo restores previous metadata cleanly
+    assert!(ctrl.undo_metadata_edit());
+}
+
+#[gpui::test]
+fn gpui_headless_window_renders_disc_workspace(cx: &mut gpui::TestAppContext) {
+    // M0/A07 exit condition: GPUI headless window instantiates and renders RustyCdRipperView
+    let dir = tempdir().unwrap();
+    let mut ctrl =
+        DesktopController::new(Journal::open_in_memory().unwrap(), dir.path().to_path_buf());
+    ctrl.load_default_simulator();
+    assert_eq!(ctrl.track_rows.len(), 2);
+
+    let (view, cx) = cx.add_window_view(|_, _| rcr_desktop::RustyCdRipperView::new(ctrl));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.controller.track_rows.len(), 2);
+        assert!(v.controller.can_eject());
+    });
+}

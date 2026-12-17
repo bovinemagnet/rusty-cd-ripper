@@ -1,0 +1,175 @@
+use rcr_core::{GOLDEN_TRACK1_SHA256, GOLDEN_TRACK2_SHA256, RipManifestV1};
+use std::path::PathBuf;
+use std::process::Command;
+use tempfile::tempdir;
+
+fn rcr_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_rcr"))
+}
+
+fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+#[test]
+fn cli_drives_inspect_simulate_rip_and_verify_contract() {
+    // 1. `rcr drives --json`
+    let drives_out = Command::new(rcr_bin())
+        .args(["drives", "--json"])
+        .output()
+        .unwrap();
+    assert!(drives_out.status.success());
+    let drives_json: serde_json::Value = serde_json::from_slice(&drives_out.stdout).unwrap();
+    assert!(
+        drives_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["id"] == "sim:golden")
+    );
+
+    // 2. `rcr inspect --drive sim:golden --offline --json`
+    let inspect_out = Command::new(rcr_bin())
+        .args(["inspect", "--drive", "sim:golden", "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert!(inspect_out.status.success());
+    let insp: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
+    assert_eq!(insp["audioTracks"], 2);
+    assert_eq!(insp["qualifiedForSecure"], true);
+
+    // 3. `rcr simulate --fixture fixtures/two-track.json --offline --json`
+    let fixture = repo_root().join("fixtures/two-track.json");
+    let sim_out = Command::new(rcr_bin())
+        .args([
+            "simulate",
+            "--fixture",
+            fixture.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(sim_out.status.code(), Some(0));
+    let sim_manifest: RipManifestV1 = serde_json::from_slice(&sim_out.stdout).unwrap();
+    assert_eq!(
+        sim_manifest.tracks[0].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK1_SHA256)
+    );
+    assert_eq!(
+        sim_manifest.tracks[1].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK2_SHA256)
+    );
+
+    // 4. `rcr rip` to temp dir + `rcr verify` (passes -> exit 0) + corrupt -> `rcr verify` (fails -> exit 4!)
+    let dir = tempdir().unwrap();
+    let archive_root = dir.path().join("archive");
+    let rip_out = Command::new(rcr_bin())
+        .args([
+            "rip",
+            "--drive",
+            "sim:golden",
+            "--mode",
+            "secure",
+            "--format",
+            "flac",
+            "--output",
+            archive_root.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rip_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&rip_out.stderr)
+    );
+    let rip_manifest: RipManifestV1 = serde_json::from_slice(&rip_out.stdout).unwrap();
+    assert!(rip_manifest.complete_lossless_archive);
+
+    // Find generated album.rip.json
+    let mut manifest_path = None;
+    for entry in walk_find(&archive_root, "album.rip.json") {
+        manifest_path = Some(entry);
+    }
+    let mp = manifest_path.expect("album.rip.json must exist");
+
+    let ver_ok = Command::new(rcr_bin())
+        .args(["verify", mp.to_str().unwrap(), "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ver_ok.status.code(), Some(0));
+
+    // Corrupt Track 1 FLAC -> `rcr verify` MUST exit 4 (integrity conflict)!
+    let t1_file = mp
+        .parent()
+        .unwrap()
+        .join(&rip_manifest.tracks[0].artifacts[0].relative_path);
+    let mut raw = std::fs::read(&t1_file).unwrap();
+    let last = raw.len() - 3;
+    raw[last] ^= 0xFF;
+    std::fs::write(&t1_file, &raw).unwrap();
+
+    let ver_bad = Command::new(rcr_bin())
+        .args(["verify", mp.to_str().unwrap(), "--offline", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ver_bad.status.code(), Some(4));
+}
+
+#[test]
+fn cli_exits_3_on_unresolved_and_2_on_invalid_drive() {
+    // Unknown drive -> exit 2
+    let bad_drive = Command::new(rcr_bin())
+        .args(["inspect", "--drive", "nonexistent", "--offline"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_drive.status.code(), Some(2));
+
+    // Alternating fault fixture -> unresolved -> exit 3!
+    let dir = tempdir().unwrap();
+    let fault_fixture = dir.path().join("alternating.json");
+    std::fs::write(
+        &fault_fixture,
+        r#"{
+            "name": "alt-fault",
+            "faults": [
+                { "lba": 10, "fault": { "kind": "alternating_bytes", "xor_a": 15, "xor_b": 240 } }
+            ]
+        }"#,
+    )
+    .unwrap();
+    let out = Command::new(rcr_bin())
+        .args([
+            "simulate",
+            "--fixture",
+            fault_fixture.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+}
+
+fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                out.extend(walk_find(&p, target_name));
+            } else if p.file_name().and_then(|s| s.to_str()) == Some(target_name) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

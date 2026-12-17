@@ -1,0 +1,18 @@
+# Dependency Register & Audit
+
+Audit date: 17 December 2026
+Rust toolchain tested: `rustc 1.100.1`, `cargo 1.100.1`, Edition 2024, `Cargo.lock` pinned.
+
+| Component | Resolved Crate & Version | Licence | Targets | Native Requirements | Notes & Replacement Rule Status |
+|---|---|---|---|---|---|
+| Desktop UI | `gpui 0.3.0`, `gpui_platform 0.3.0` (`runtime_shaders`) | Apache-2.0 | Linux, macOS, Windows | Platform graphics / windowing | Single GPUI version verified; headless smoke test passing. |
+| Core Hashing | `sha2 0.10.9`, `sha1 0.10.7`, `hex 0.4.3`, `base64 0.22.1` | MIT / Apache-2.0 | All | None (pure Rust) | Used for canonical PCM SHA-256, file SHA-256, and MusicBrainz Disc ID. |
+| WAV Encoder | `hound 3.5.1` | Apache-2.0 | All | None (pure Rust) | Explicit `finalize()`, 4 GiB RIFF size check, reopened via `symphonia`. |
+| FLAC Encoder | Internal `rcr-audio::flac` (`FlacEncoder`) | Apache-2.0 | All | None (pure Rust) | Streaming fixed-4096-frame encoder with FIXED orders 0..4, Rice coding, CRC-8/16, RFC 1321 MD5, VorbisComment, and PICTURE. Verified against both `symphonia` and reference `flac -t`. |
+| Independent Decoder | `symphonia 0.5.5` (`flac`, `mp3`, `pcm`, `wav`) | MPL-2.0 | All | None (pure Rust) | Enabled only required codecs. Decodes to exact integer PCM for bit-exact lossless verification. |
+| Optional MP3 | `rcr-audio::mp3` (`lame` binary adapter, optional) | Apache-2.0 (adapter); LAME LGPL (external) | Linux, macOS, Windows | External `lame` binary when MP3 requested | Zero optical re-reads; writes ID3v2.4 (`TALB`, `TIT2`, `TPE1`, `TPE2`, `TRCK`, `TPOS`, `TDRC`, `TCON`, `TCOM`, `TSRC`, `TXXX`, `UFID`, `APIC`); validated via `symphonia`. Failure never invalidates lossless archive. |
+| Persistence | `rusqlite 0.43.0` (`bundled` -> `libsqlite3-sys 0.40.0`) | MIT / Public Domain (SQLite) | All | Bundled C SQLite | WAL mode, transactional migrations, `PRAGMA user_version` downgrade guard. |
+| HTTP & Providers | `reqwest 0.12.28` (`json`, `rustls-tls`), `tokio 1.54.2` | MIT / Apache-2.0 | All | None (rustls) | Serial 1 req/s MusicBrainz limiter, retry/backoff, zero network in offline mode. AccurateRip online feature-gated off by default. |
+| Image Guards | `imagesize 0.15.0`, `image 0.25.10` (`jpeg`, `png`, `webp`) | MIT / Apache-2.0 | All | None (pure Rust) | Header dimension pre-check (25 MP cap) and 10 MiB limit before pixel decode. |
+| CLI & Serde | `clap 4.6.10`, `serde 1.0.230`, `serde_json 1.0.157`, `chrono 0.4.46`, `uuid 1.29.3`, `thiserror 2.0.21` | MIT / Apache-2.0 | All | None (pure Rust) | Deterministic JSON manifest & NDJSON events. |
+| Testing | `proptest 1.12.0`, `tempfile 3.27.0` | MIT / Apache-2.0 | All | None | Property tests for signed offset arithmetic and temporary filesystem isolation. |

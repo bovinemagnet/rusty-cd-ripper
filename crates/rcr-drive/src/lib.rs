@@ -1,0 +1,19 @@
+//! Optical drive simulator, fault injection, capability probes, and platform hardware adapters.
+
+pub mod extractor;
+#[cfg(target_os = "macos")]
+pub mod macos;
+pub mod platform;
+pub mod probe;
+pub mod simulator;
+
+pub use extractor::{ExtractError, ExtractionControl, TrackExtractionOutcome, TrackExtractor};
+pub use platform::{
+    DiscoveredDrive, ScsiSense, UnqualifiedSystemDrive, build_mmc_read_cd_cdb,
+    build_mmc_read_toc_cdb, discover_system_drives, open_system_drive,
+    unqualified_physical_profile,
+};
+pub use probe::{DriveProbeReport, plan_cache_eviction_range, run_readonly_drive_probe};
+pub use simulator::{
+    FaultKind, FixtureConfig, GeneratorKind, GuardConfig, ScriptedFault, SimulatedDrive,
+};

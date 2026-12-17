@@ -1,0 +1,14 @@
+{
+  "name": "golden-two-track",
+  "description": "PRD Architecture §5 synthetic two-track offline fixture",
+  "generator": "golden_two_track",
+  "offsetFrames": 0,
+  "cacheSectors": 0,
+  "accurateStream": true,
+  "c2Supported": false,
+  "guards": {
+    "leadInReadable": false,
+    "leadOutReadable": false
+  },
+  "faults": []
+}

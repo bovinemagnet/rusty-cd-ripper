@@ -1,0 +1,52 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/rcr-core",
+    "crates/rcr-drive",
+    "crates/rcr-audio",
+    "crates/rcr-providers",
+    "crates/rcr-app",
+    "crates/rcr-cli",
+    "crates/rcr-desktop",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+rcr-core = { path = "crates/rcr-core" }
+rcr-drive = { path = "crates/rcr-drive" }
+rcr-audio = { path = "crates/rcr-audio" }
+rcr-providers = { path = "crates/rcr-providers" }
+rcr-app = { path = "crates/rcr-app" }
+
+base64 = "0.22.1"
+chrono = { version = "0.4.46", features = ["serde"] }
+clap = { version = "4.6.10", features = ["derive"] }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+hex = "0.4.3"
+hound = "3.5.1"
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }
+imagesize = "0.15.0"
+libc = "0.2.191"
+proptest = "1.12.0"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+sha1 = "0.10.7"
+sha2 = "0.10.9"
+symphonia = { version = "0.5.5", default-features = false, features = ["flac", "mp3", "pcm", "wav"] }
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["macros", "rt-multi-thread", "sync", "time"] }
+uuid = { version = "1.29.3", features = ["serde", "v4"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

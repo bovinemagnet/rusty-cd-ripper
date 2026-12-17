@@ -1,0 +1,397 @@
+use crate::encoder::hash_file_sha256;
+use crate::spool::AudioError;
+use rcr_core::{CHANNELS, FileRecheckStatus, SAMPLE_RATE_HZ, StreamingSha256};
+use std::fs::File;
+use std::path::Path;
+use symphonia::core::audio::{AudioBufferRef, Signal};
+use symphonia::core::codecs::DecoderOptions;
+use symphonia::core::errors::Error as SymphoniaError;
+use symphonia::core::formats::FormatOptions;
+use symphonia::core::io::MediaSourceStream;
+use symphonia::core::meta::MetadataOptions;
+use symphonia::core::probe::Hint;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedVerification {
+    pub file_sha256: String,
+    pub byte_length: u64,
+    pub decoded_pcm_sha256: String,
+    pub decoded_frames: u64,
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+/// Independently reopen an encoded lossless file (FLAC or WAV) from disk, decode to exact
+/// integer 16-bit stereo LE PCM via `symphonia`, and verify sample rate, channels, frame count,
+/// and complete PCM SHA-256 against the accepted source (FR-08, ADR-07).
+pub fn decode_and_hash_lossless(path: &Path) -> Result<DecodedVerification, AudioError> {
+    let (file_sha256, byte_length) = hash_file_sha256(path)?;
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| AudioError::DecodeFailed(format!("probe failed: {e}")))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| AudioError::DecodeFailed("no default audio track".into()))?;
+    let track_id = track.id;
+    let codec_params = track.codec_params.clone();
+
+    let sample_rate = codec_params
+        .sample_rate
+        .ok_or_else(|| AudioError::DecodeFailed("missing sample rate".into()))?;
+    let channels = codec_params
+        .channels
+        .map(|c| c.count())
+        .ok_or_else(|| AudioError::DecodeFailed("missing channel count".into()))?;
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&codec_params, &DecoderOptions { verify: true })
+        .map_err(|e| AudioError::DecodeFailed(format!("decoder init failed: {e}")))?;
+
+    let mut pcm_hasher = StreamingSha256::new();
+    let mut decoded_frames: u64 = 0;
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(SymphoniaError::ResetRequired) => {
+                return Err(AudioError::DecodeFailed("unexpected stream reset".into()));
+            }
+            Err(e) => {
+                return Err(AudioError::DecodeFailed(format!("packet read failed: {e}")));
+            }
+        };
+
+        if packet.track_id() != track_id {
+            continue;
+        }
+
+        let decoded = decoder
+            .decode(&packet)
+            .map_err(|e| AudioError::DecodeFailed(format!("frame decode failed: {e}")))?;
+
+        let frame_count = decoded.frames();
+        if decoded.spec().channels.count() != channels {
+            return Err(AudioError::FormatMismatch(
+                "mid-stream channel count change".into(),
+            ));
+        }
+
+        let mut chunk_bytes = Vec::with_capacity(frame_count * channels * 2);
+        match decoded {
+            AudioBufferRef::S16(buf) => {
+                let l = buf.chan(0);
+                let r = buf.chan(1);
+                for i in 0..frame_count {
+                    chunk_bytes.extend_from_slice(&l[i].to_le_bytes());
+                    chunk_bytes.extend_from_slice(&r[i].to_le_bytes());
+                }
+            }
+            AudioBufferRef::S32(buf) => {
+                // Symphonia's FLAC decoder returns 16-bit samples in S32 (sign-extended in low 16 bits or shifted depending on codec).
+                // For FLAC, symphonia shifts samples to the top of S32 (left-shifted by 16 for 16-bit)!
+                let shift = if codec_params.bits_per_sample == Some(16) {
+                    16
+                } else {
+                    0
+                };
+                let l = buf.chan(0);
+                let r = buf.chan(1);
+                for i in 0..frame_count {
+                    let ls = (l[i] >> shift) as i16;
+                    let rs = (r[i] >> shift) as i16;
+                    chunk_bytes.extend_from_slice(&ls.to_le_bytes());
+                    chunk_bytes.extend_from_slice(&rs.to_le_bytes());
+                }
+            }
+            other => {
+                return Err(AudioError::FormatMismatch(format!(
+                    "unexpected non-integer sample buffer format: {:?}",
+                    other.spec()
+                )));
+            }
+        }
+
+        pcm_hasher.update(&chunk_bytes);
+        decoded_frames += frame_count as u64;
+    }
+
+    Ok(DecodedVerification {
+        file_sha256,
+        byte_length,
+        decoded_pcm_sha256: pcm_hasher.finalize_hex(),
+        decoded_frames,
+        sample_rate,
+        channels,
+    })
+}
+
+/// Strictly validate a lossless file against expected PCM SHA-256 and exact frame count (FR-08).
+pub fn verify_lossless_against_source(
+    path: &Path,
+    expected_pcm_sha256: &str,
+    expected_frames: u64,
+) -> Result<DecodedVerification, AudioError> {
+    let dec = decode_and_hash_lossless(path)?;
+    if dec.sample_rate != SAMPLE_RATE_HZ {
+        return Err(AudioError::FormatMismatch(format!(
+            "expected sample rate {SAMPLE_RATE_HZ} Hz, got {} Hz",
+            dec.sample_rate
+        )));
+    }
+    if dec.channels != CHANNELS as usize {
+        return Err(AudioError::FormatMismatch(format!(
+            "expected {CHANNELS} channels, got {}",
+            dec.channels
+        )));
+    }
+    if dec.decoded_frames != expected_frames {
+        return Err(AudioError::FormatMismatch(format!(
+            "expected {expected_frames} frames, decoded {}",
+            dec.decoded_frames
+        )));
+    }
+    if dec.decoded_pcm_sha256 != expected_pcm_sha256 {
+        return Err(AudioError::PcmMismatch {
+            expected: expected_pcm_sha256.to_string(),
+            actual: dec.decoded_pcm_sha256,
+        });
+    }
+    Ok(dec)
+}
+
+/// Validate a lossy MP3 derivative: decodable, 44.1 kHz, 2 channels, duration within LAME encoder delay/padding (FR-09).
+/// Never claims bit-exact PCM!
+pub fn verify_mp3_derivative(
+    path: &Path,
+    expected_source_frames: u64,
+) -> Result<(String, u64, u64), AudioError> {
+    let (file_sha256, byte_length) = hash_file_sha256(path)?;
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    hint.with_extension("mp3");
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| AudioError::DecodeFailed(format!("MP3 probe failed: {e}")))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| AudioError::DecodeFailed("no MP3 track found".into()))?;
+    let track_id = track.id;
+    let params = track.codec_params.clone();
+
+    if params.sample_rate != Some(SAMPLE_RATE_HZ) {
+        return Err(AudioError::FormatMismatch(format!(
+            "MP3 sample rate {:?} != {SAMPLE_RATE_HZ}",
+            params.sample_rate
+        )));
+    }
+    if params.channels.map(|c| c.count()) != Some(CHANNELS as usize) {
+        return Err(AudioError::FormatMismatch("MP3 is not stereo".into()));
+    }
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions::default())
+        .map_err(|e| AudioError::DecodeFailed(format!("MP3 decoder init failed: {e}")))?;
+
+    let mut decoded_frames: u64 = 0;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(e) => {
+                return Err(AudioError::DecodeFailed(format!("MP3 packet error: {e}")));
+            }
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = decoder
+            .decode(&packet)
+            .map_err(|e| AudioError::DecodeFailed(format!("MP3 decode error: {e}")))?;
+        decoded_frames += decoded.frames() as u64;
+    }
+
+    // Account for LAME encoder delay (~576-1105 samples) + trailing frame padding (up to 1152*2 = 2304 samples)
+    let diff = decoded_frames.abs_diff(expected_source_frames);
+    if diff > 4096 {
+        return Err(AudioError::FormatMismatch(format!(
+            "MP3 playback length {decoded_frames} frames deviates from source {expected_source_frames} by {diff} frames"
+        )));
+    }
+
+    Ok((file_sha256, byte_length, decoded_frames))
+}
+
+/// Offline recheck of an archived lossless file distinguishing Missing, Retagged, Corrupted, and Verified (FR-17).
+pub fn recheck_lossless_artifact(
+    path: &Path,
+    expected_file_sha256: &str,
+    expected_pcm_sha256: &str,
+    expected_frames: u64,
+) -> (FileRecheckStatus, Option<String>, Option<String>, String) {
+    if !path.exists() {
+        return (
+            FileRecheckStatus::Missing,
+            None,
+            None,
+            "archived file is missing from disk".into(),
+        );
+    }
+    match decode_and_hash_lossless(path) {
+        Ok(dec) => {
+            if dec.sample_rate != SAMPLE_RATE_HZ
+                || dec.channels != CHANNELS as usize
+                || dec.decoded_frames != expected_frames
+                || dec.decoded_pcm_sha256 != expected_pcm_sha256
+            {
+                (
+                    FileRecheckStatus::Corrupted,
+                    Some(dec.file_sha256),
+                    Some(dec.decoded_pcm_sha256),
+                    format!(
+                        "decoded PCM mismatch or format error (frames={}, sr={}, ch={})",
+                        dec.decoded_frames, dec.sample_rate, dec.channels
+                    ),
+                )
+            } else if dec.file_sha256 != expected_file_sha256 {
+                // FR-08 & FR-17: PCM intact, file bytes changed -> separately identifiable as Retagged!
+                (
+                    FileRecheckStatus::Retagged,
+                    Some(dec.file_sha256),
+                    Some(dec.decoded_pcm_sha256),
+                    "decoded PCM matches original archive, but container/tags changed".into(),
+                )
+            } else {
+                (
+                    FileRecheckStatus::Verified,
+                    Some(dec.file_sha256),
+                    Some(dec.decoded_pcm_sha256),
+                    "file SHA-256 and decoded PCM SHA-256 match manifest".into(),
+                )
+            }
+        }
+        Err(e) => {
+            let file_sha = hash_file_sha256(path).ok().map(|(h, _)| h);
+            (
+                FileRecheckStatus::Corrupted,
+                file_sha,
+                None,
+                format!("decode failed: {e}"),
+            )
+        }
+    }
+}
+
+/// Decode a verified lossless file (FLAC or WAV) and stream its integer stereo frames to a callback
+/// (used for generating portable MP3 copies without re-reading the optical disc, FR-09!).
+pub fn stream_decode_lossless_frames<F>(path: &Path, mut cb: F) -> Result<u64, AudioError>
+where
+    F: FnMut(&[[i16; 2]]) -> Result<(), AudioError>,
+{
+    let file = File::open(path)?;
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+
+    let probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .map_err(|e| AudioError::DecodeFailed(format!("probe failed: {e}")))?;
+
+    let mut format = probed.format;
+    let track = format
+        .default_track()
+        .ok_or_else(|| AudioError::DecodeFailed("no default audio track".into()))?;
+    let track_id = track.id;
+    let params = track.codec_params.clone();
+    let shift = if params.bits_per_sample == Some(16) {
+        16
+    } else {
+        0
+    };
+
+    let mut decoder = symphonia::default::get_codecs()
+        .make(&params, &DecoderOptions { verify: true })
+        .map_err(|e| AudioError::DecodeFailed(format!("decoder init failed: {e}")))?;
+
+    let mut total_frames = 0u64;
+    let mut frame_buf = Vec::new();
+
+    loop {
+        let packet = match format.next_packet() {
+            Ok(p) => p,
+            Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            Err(e) => return Err(AudioError::DecodeFailed(e.to_string())),
+        };
+        if packet.track_id() != track_id {
+            continue;
+        }
+        let decoded = decoder
+            .decode(&packet)
+            .map_err(|e| AudioError::DecodeFailed(e.to_string()))?;
+        let n = decoded.frames();
+        frame_buf.clear();
+        frame_buf.reserve(n);
+        match decoded {
+            AudioBufferRef::S16(buf) => {
+                let l = buf.chan(0);
+                let r = buf.chan(1);
+                for i in 0..n {
+                    frame_buf.push([l[i], r[i]]);
+                }
+            }
+            AudioBufferRef::S32(buf) => {
+                let l = buf.chan(0);
+                let r = buf.chan(1);
+                for i in 0..n {
+                    frame_buf.push([(l[i] >> shift) as i16, (r[i] >> shift) as i16]);
+                }
+            }
+            _ => {
+                return Err(AudioError::FormatMismatch(
+                    "unsupported sample format".into(),
+                ));
+            }
+        }
+        cb(&frame_buf)?;
+        total_frames += n as u64;
+    }
+
+    Ok(total_frames)
+}

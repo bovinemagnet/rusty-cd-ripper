@@ -1,0 +1,23 @@
+[package]
+name = "rcr-audio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+mp3 = []
+
+[dependencies]
+hound.workspace = true
+rcr-core.workspace = true
+serde.workspace = true
+symphonia.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+tempfile.workspace = true
+
+[lints]
+workspace = true

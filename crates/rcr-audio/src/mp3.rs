@@ -1,0 +1,236 @@
+use crate::encoder::{AudioCodec, Encoder, Mp3Preset, StagedFile, TrackTags, hash_file_sha256};
+use crate::spool::AudioError;
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Optional MP3 portable derivative encoder (FR-09, ADR-07, A11).
+/// Uses external `lame` binary with presets V0, V2, or 320 kbps CBR and prepends an ID3v2.4 tag block
+/// following the ADR-07 Picard mapping. Never requires optical re-reads.
+pub struct Mp3Encoder {
+    path: PathBuf,
+    preset: Mp3Preset,
+    tags: TrackTags,
+    temp_pcm_path: PathBuf,
+    temp_pcm: File,
+    total_frames: u64,
+}
+
+impl Mp3Encoder {
+    pub fn is_lame_available() -> bool {
+        Command::new("lame")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    pub fn create(
+        path: impl AsRef<Path>,
+        preset: Mp3Preset,
+        tags: TrackTags,
+    ) -> Result<Self, AudioError> {
+        if !Self::is_lame_available() {
+            return Err(AudioError::Mp3(
+                "LAME encoder binary ('lame') not available on PATH".into(),
+            ));
+        }
+        let path = path.as_ref().to_path_buf();
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temp_pcm_path = path.with_extension("mp3.pcm.tmp");
+        let temp_pcm = File::create(&temp_pcm_path)?;
+        Ok(Self {
+            path,
+            preset,
+            tags,
+            temp_pcm_path,
+            temp_pcm,
+            total_frames: 0,
+        })
+    }
+}
+
+impl Encoder for Mp3Encoder {
+    fn write_frames(&mut self, frames: &[[i16; 2]]) -> Result<(), AudioError> {
+        let mut buf = Vec::with_capacity(frames.len() * 4);
+        for &[l, r] in frames {
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+        self.temp_pcm.write_all(&buf)?;
+        self.total_frames += frames.len() as u64;
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<StagedFile, AudioError> {
+        self.temp_pcm.flush()?;
+        drop(self.temp_pcm);
+
+        let raw_mp3_path = self.path.with_extension("mp3.raw.tmp");
+        let mut cmd = Command::new("lame");
+        cmd.args([
+            "-r",
+            "-s",
+            "44.1",
+            "--bitwidth",
+            "16",
+            "--signed",
+            "--little-endian",
+            "-m",
+            "j",
+            "--silent",
+        ]);
+        match self.preset {
+            Mp3Preset::V0 => {
+                cmd.args(["-V", "0"]);
+            }
+            Mp3Preset::V2 => {
+                cmd.args(["-V", "2"]);
+            }
+            Mp3Preset::Cbr320 => {
+                cmd.args(["-b", "320"]);
+            }
+        }
+        cmd.arg(&self.temp_pcm_path).arg(&raw_mp3_path);
+
+        let status = cmd
+            .status()
+            .map_err(|e| AudioError::Mp3(format!("failed to invoke lame: {e}")))?;
+        let _ = std::fs::remove_file(&self.temp_pcm_path);
+        if !status.success() {
+            let _ = std::fs::remove_file(&raw_mp3_path);
+            return Err(AudioError::Mp3(format!(
+                "lame exited with non-zero status {status}"
+            )));
+        }
+
+        // Prepend ID3v2.4 tag block (ADR-07 Picard mapping) to the LAME MP3 stream
+        let id3 = build_id3v24_tag(&self.tags);
+        let mut final_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.path)?;
+        final_file.write_all(&id3)?;
+        let mut raw_mp3 = File::open(&raw_mp3_path)?;
+        let mut copy_buf = [0u8; 64 * 1024];
+        loop {
+            let n = raw_mp3.read(&mut copy_buf)?;
+            if n == 0 {
+                break;
+            }
+            final_file.write_all(&copy_buf[..n])?;
+        }
+        final_file.sync_all()?;
+        drop(raw_mp3);
+        let _ = std::fs::remove_file(&raw_mp3_path);
+
+        let (file_sha256, byte_length) = hash_file_sha256(&self.path)?;
+        Ok(StagedFile {
+            path: self.path,
+            codec: AudioCodec::Mp3(self.preset),
+            byte_length,
+            file_sha256,
+            total_frames: self.total_frames,
+        })
+    }
+}
+
+/// Build an ID3v2.4 tag block matching ADR-07 (TALB, TIT2, TPE1, TPE2, TRCK, TPOS, TDRC, TCON, TCOM, TSRC, TXXX, UFID, APIC).
+pub fn build_id3v24_tag(tags: &TrackTags) -> Vec<u8> {
+    let mut frames = Vec::new();
+
+    let push_text = |out: &mut Vec<u8>, id: &[u8; 4], val: &str| {
+        if val.is_empty() {
+            return;
+        }
+        let mut payload = Vec::with_capacity(1 + val.len());
+        payload.push(3u8); // UTF-8 encoding in ID3v2.4
+        payload.extend_from_slice(val.as_bytes());
+        write_id3v24_frame(out, id, &payload);
+    };
+
+    push_text(&mut frames, b"TALB", &tags.album);
+    push_text(&mut frames, b"TIT2", &tags.title);
+    push_text(&mut frames, b"TPE1", &tags.artist);
+    push_text(&mut frames, b"TPE2", &tags.album_artist);
+    if tags.track_number > 0 {
+        let trck = if tags.track_total > 0 {
+            format!("{}/{}", tags.track_number, tags.track_total)
+        } else {
+            tags.track_number.to_string()
+        };
+        push_text(&mut frames, b"TRCK", &trck);
+    }
+    if tags.disc_number > 0 {
+        let tpos = if tags.disc_total > 0 {
+            format!("{}/{}", tags.disc_number, tags.disc_total)
+        } else {
+            tags.disc_number.to_string()
+        };
+        push_text(&mut frames, b"TPOS", &tpos);
+    }
+    push_text(&mut frames, b"TDRC", &tags.date);
+    push_text(&mut frames, b"TCON", &tags.genre);
+    push_text(&mut frames, b"TCOM", &tags.composer);
+    push_text(&mut frames, b"TSRC", &tags.isrc);
+
+    if let Some(ref album_mbid) = tags.musicbrainz_album_id
+        && !album_mbid.is_empty()
+    {
+        let mut payload = Vec::new();
+        payload.push(3u8); // UTF-8
+        payload.extend_from_slice(b"MusicBrainz Album Id\0");
+        payload.extend_from_slice(album_mbid.as_bytes());
+        write_id3v24_frame(&mut frames, b"TXXX", &payload);
+    }
+
+    if let Some(ref rec_mbid) = tags.musicbrainz_track_id
+        && !rec_mbid.is_empty()
+    {
+        let mut payload = Vec::new();
+        payload.extend_from_slice(b"http://musicbrainz.org\0");
+        payload.extend_from_slice(rec_mbid.as_bytes());
+        write_id3v24_frame(&mut frames, b"UFID", &payload);
+    }
+
+    if let Some(ref cover) = tags.cover_art {
+        let mut payload = Vec::new();
+        payload.push(3u8); // UTF-8
+        payload.extend_from_slice(cover.mime_type.as_bytes());
+        payload.push(0);
+        payload.push(3u8); // Front cover
+        payload.push(0); // Empty description
+        payload.extend_from_slice(&cover.data);
+        write_id3v24_frame(&mut frames, b"APIC", &payload);
+    }
+
+    let mut tag = Vec::with_capacity(10 + frames.len());
+    tag.extend_from_slice(b"ID3");
+    tag.push(4); // ID3v2.4
+    tag.push(0); // Revision 0
+    tag.push(0); // Flags
+    tag.extend_from_slice(&encode_syncsafe_u32(frames.len() as u32));
+    tag.extend_from_slice(&frames);
+    tag
+}
+
+fn write_id3v24_frame(out: &mut Vec<u8>, id: &[u8; 4], payload: &[u8]) {
+    out.extend_from_slice(id);
+    out.extend_from_slice(&encode_syncsafe_u32(payload.len() as u32));
+    out.extend_from_slice(&[0u8, 0u8]); // Flags
+    out.extend_from_slice(payload);
+}
+
+fn encode_syncsafe_u32(val: u32) -> [u8; 4] {
+    [
+        ((val >> 21) & 0x7F) as u8,
+        ((val >> 14) & 0x7F) as u8,
+        ((val >> 7) & 0x7F) as u8,
+        (val & 0x7F) as u8,
+    ]
+}

@@ -1,0 +1,369 @@
+use rcr_app::{
+    AppError, FailPoint, Journal, JournalError, PublishError, RipRequest, RipService,
+    export_sanitized_diagnostics, resolve_safe_destination,
+};
+use rcr_audio::{AudioCodec, Mp3Encoder, Mp3Preset, parse_and_validate_cue};
+use rcr_core::{
+    AlbumMetadata, CoverArt, EditableField, FileRecheckStatus, GOLDEN_TRACK1_SHA256,
+    GOLDEN_TRACK2_SHA256, TrackNumber,
+};
+use rcr_drive::{ExtractionControl, FixtureConfig, GeneratorKind, SimulatedDrive};
+use std::path::Path;
+use tempfile::tempdir;
+
+fn night_sessions_disc2_metadata() -> AlbumMetadata {
+    let t1 = TrackNumber::new(1).unwrap();
+    let t2 = TrackNumber::new(2).unwrap();
+    let mut meta = AlbumMetadata::fallback("golden", &[t1, t2]);
+    meta.album = EditableField::from_provider("Night Sessions");
+    meta.album_artist = EditableField::from_provider("Various Artists");
+    meta.release_date = EditableField::from_provider("1998-05-01");
+    meta.genre = EditableField::from_provider("Electronic");
+    meta.disc_number = 2;
+    meta.disc_total = 2;
+    meta.is_compilation = true;
+    meta.tracks[0].artist = EditableField::from_provider("Artist A");
+    meta.tracks[0].title = EditableField::from_provider("Opening");
+    meta.tracks[1].artist = EditableField::from_provider("Artist B");
+    meta.tracks[1].title = EditableField::from_provider("Continuum");
+    meta.cover_art = Some(CoverArt {
+        mime_type: "image/png".into(),
+        width: 1,
+        height: 1,
+        data: vec![0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A],
+        source: "synthetic".into(),
+    });
+    meta
+}
+
+#[test]
+fn mymediascanner_compilation_disc2_layout_cue_manifest_and_portable_copy() {
+    let dir = tempdir().unwrap();
+    let archive_root = dir.path().join("Archive");
+    let portable_root = dir.path().join("Portable");
+    let db_path = dir.path().join("journal.sqlite");
+
+    let service = RipService::new(Journal::open(&db_path).unwrap());
+    let mut drive = SimulatedDrive::from_fixture("sim-0", FixtureConfig::default());
+
+    let mut targets = vec![AudioCodec::Flac];
+    if Mp3Encoder::is_lame_available() {
+        targets.push(AudioCodec::Mp3(Mp3Preset::V0));
+    }
+
+    let mut req = RipRequest::default_secure_flac(archive_root.clone());
+    req.targets = targets;
+    req.portable_root = Some(portable_root.clone());
+    req.metadata = Some(night_sessions_disc2_metadata());
+
+    let outcome = service
+        .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+        .unwrap();
+
+    assert!(outcome.manifest.complete);
+    assert!(outcome.manifest.complete_lossless_archive);
+    assert_eq!(outcome.manifest.tracks.len(), 2);
+    assert_eq!(
+        outcome.manifest.tracks[0].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK1_SHA256)
+    );
+    assert_eq!(
+        outcome.manifest.tracks[1].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK2_SHA256)
+    );
+
+    let expected_album_dir = archive_root.join("Various Artists/1998 - Night Sessions/Disc 02");
+    assert_eq!(outcome.archive_dir, expected_album_dir);
+    assert!(
+        expected_album_dir
+            .join("01 - Artist A - Opening.flac")
+            .exists()
+    );
+    assert!(
+        expected_album_dir
+            .join("02 - Artist B - Continuum.flac")
+            .exists()
+    );
+    assert!(expected_album_dir.join("cover.png").exists());
+    assert!(expected_album_dir.join("album.cue").exists());
+    assert!(expected_album_dir.join("album.rip.txt").exists());
+    assert!(expected_album_dir.join("album.rip.json").exists());
+
+    // Validate CUE resolves every file and physical track number cleanly
+    let cue_text = std::fs::read_to_string(expected_album_dir.join("album.cue")).unwrap();
+    let parsed_cue = parse_and_validate_cue(&cue_text, Some(&expected_album_dir)).unwrap();
+    assert_eq!(parsed_cue.len(), 2);
+    assert_eq!(parsed_cue[0].file, "01 - Artist A - Opening.flac");
+    assert_eq!(parsed_cue[1].file, "02 - Artist B - Continuum.flac");
+
+    // Portable copy exists separately with NO duplicate CUE in archive
+    if Mp3Encoder::is_lame_available() {
+        let port_dir = portable_root.join("Various Artists/1998 - Night Sessions/Disc 02");
+        assert!(port_dir.join("01 - Artist A - Opening.mp3").exists());
+        assert!(port_dir.join("02 - Artist B - Continuum.mp3").exists());
+        assert!(!port_dir.join("album.cue").exists());
+    }
+
+    // Re-running into the same directory without resume MUST refuse overwrite (no-clobber, FR-13)!
+    let err = service
+        .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AppError::Publish(PublishError::TargetAlreadyExists(_))
+    ));
+}
+
+#[test]
+fn crash_injection_at_every_publication_step_reconciles_idempotently_on_resume() {
+    let fail_points = [
+        FailPoint::AfterTempWrite,
+        FailPoint::AfterTempSync,
+        FailPoint::AfterFileCommit,
+        FailPoint::BeforeManifestPublish,
+    ];
+
+    for fp in fail_points {
+        let dir = tempdir().unwrap();
+        let archive_root = dir.path().join("Archive");
+        let db_path = dir.path().join("journal.sqlite");
+
+        // 1. Crash during publication at failpoint `fp`
+        let job_id = {
+            let service = RipService::new(Journal::open(&db_path).unwrap());
+            let mut drive = SimulatedDrive::from_fixture("sim-crash", FixtureConfig::default());
+            let mut req = RipRequest::default_secure_flac(archive_root.clone());
+            req.fail_point = fp;
+            let err = service
+                .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+                .unwrap_err();
+            assert!(
+                matches!(err, AppError::Publish(PublishError::InjectedCrash(x)) if x == fp),
+                "expected injected crash at {fp:?}, got {err:?}"
+            );
+            service.journal().list_jobs().unwrap()[0].job_id.clone()
+        };
+
+        // 2. Restart fresh service from SQLite journal and resume the crashed job!
+        let service = RipService::new(Journal::open(&db_path).unwrap());
+        let mut drive = SimulatedDrive::from_fixture("sim-crash", FixtureConfig::default());
+        let mut req = RipRequest::default_secure_flac(archive_root.clone());
+        req.resume_job_id = Some(job_id.clone());
+        req.fail_point = FailPoint::None;
+
+        let outcome = service
+            .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+            .unwrap();
+        assert_eq!(outcome.job_id, job_id);
+        assert!(
+            outcome.manifest.complete_lossless_archive,
+            "failed resume after {fp:?}"
+        );
+
+        // Verify zero orphaned `.rcr-tmp-*` files remain and all archived files pass offline verify!
+        let entries: Vec<String> = std::fs::read_dir(&outcome.archive_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            !entries.iter().any(|n| n.starts_with(".rcr-tmp-")),
+            "stale temp file left behind after {fp:?}: {entries:?}"
+        );
+
+        let rev = service
+            .verify_manifest_offline(outcome.manifest_path.as_ref().unwrap(), true)
+            .unwrap();
+        assert!(rev.all_passed);
+        assert_eq!(rev.entries.len(), 2);
+    }
+}
+
+#[test]
+fn resume_rejects_different_pressing_with_identical_toc_and_firmware_change() {
+    let dir = tempdir().unwrap();
+    let archive_root = dir.path().join("Archive");
+    let db_path = dir.path().join("journal.sqlite");
+    let service = RipService::new(Journal::open(&db_path).unwrap());
+
+    // Start job on GoldenTwoTrack and crash before finishing
+    let mut drive1 = SimulatedDrive::from_fixture("sim-1", FixtureConfig::default());
+    let mut req = RipRequest::default_secure_flac(archive_root.clone());
+    req.fail_point = FailPoint::BeforeManifestPublish;
+    let _ = service.run_rip(&mut drive1, &req, &ExtractionControl::default(), None);
+    let job_id = service.journal().list_jobs().unwrap()[0].job_id.clone();
+
+    // Swap in a different pressing (NonPeriodic generator) with the EXACT SAME two-track TOC!
+    let mut drive_other_pressing = SimulatedDrive::from_fixture(
+        "sim-1",
+        FixtureConfig {
+            generator: GeneratorKind::NonPeriodic,
+            ..FixtureConfig::default()
+        },
+    );
+    req.fail_point = FailPoint::None;
+    req.resume_job_id = Some(job_id.clone());
+    let err = service
+        .run_rip(
+            &mut drive_other_pressing,
+            &req,
+            &ExtractionControl::default(),
+            None,
+        )
+        .unwrap_err();
+    assert!(matches!(err, AppError::SessionIdentityMismatch(_)));
+
+    // Change drive firmware on original disc -> also rejected!
+    let mut drive_fw = SimulatedDrive::from_fixture("sim-1", FixtureConfig::default());
+    drive_fw.profile_mut().key.firmware = "2.00".into();
+    let err_fw = service
+        .run_rip(&mut drive_fw, &req, &ExtractionControl::default(), None)
+        .unwrap_err();
+    assert!(matches!(err_fw, AppError::SessionIdentityMismatch(_)));
+}
+
+#[test]
+fn offline_verify_appends_evidence_and_portable_reencode_needs_no_drive() {
+    let dir = tempdir().unwrap();
+    let archive_root = dir.path().join("Archive");
+    let portable_root = dir.path().join("PortableLater");
+    let service = RipService::new(Journal::open_in_memory().unwrap());
+    let mut drive = SimulatedDrive::from_fixture("sim-v", FixtureConfig::default());
+
+    let req = RipRequest::default_secure_flac(archive_root.clone());
+    let outcome = service
+        .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+        .unwrap();
+    let manifest_path = outcome.manifest_path.unwrap();
+
+    // 1. Offline verify passes and appends a ReverificationRecord without modifying original track extraction!
+    let rev1 = service
+        .verify_manifest_offline(&manifest_path, true)
+        .unwrap();
+    assert!(rev1.all_passed);
+    assert!(
+        rev1.entries
+            .iter()
+            .all(|e| e.status == FileRecheckStatus::Verified)
+    );
+
+    // 2. Corrupt Track 1 and delete Track 2 -> distinct Corrupted and Missing diagnoses!
+    let t1_path = outcome
+        .archive_dir
+        .join(&outcome.manifest.tracks[0].artifacts[0].relative_path);
+    let t2_path = outcome
+        .archive_dir
+        .join(&outcome.manifest.tracks[1].artifacts[0].relative_path);
+
+    // First test portable MP3 re-encode BEFORE corrupting (zero optical reads!)
+    if Mp3Encoder::is_lame_available() {
+        let mp3s = service
+            .reencode_portable_from_manifest(&manifest_path, Mp3Preset::V2, &portable_root, None)
+            .unwrap();
+        assert_eq!(mp3s.len(), 2);
+        assert!(mp3s.iter().all(|p| p.exists()));
+    }
+
+    let mut raw1 = std::fs::read(&t1_path).unwrap();
+    let idx = raw1.len() - 4;
+    raw1[idx] ^= 0xAA;
+    std::fs::write(&t1_path, &raw1).unwrap();
+    std::fs::remove_file(&t2_path).unwrap();
+
+    let rev2 = service
+        .verify_manifest_offline(&manifest_path, true)
+        .unwrap();
+    assert!(!rev2.all_passed);
+    assert_eq!(rev2.entries[0].status, FileRecheckStatus::Corrupted);
+    assert_eq!(rev2.entries[1].status, FileRecheckStatus::Missing);
+
+    // Manifest now holds BOTH reverification records, while original extraction record is untouched!
+    let reloaded: rcr_core::RipManifestV1 =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(reloaded.reverifications.len(), 2);
+    assert_eq!(
+        reloaded.tracks[0].pcm_sha256.as_deref(),
+        Some(GOLDEN_TRACK1_SHA256)
+    );
+}
+
+#[test]
+fn storage_full_drive_lock_symlink_rejection_journal_downgrade_and_privacy_redaction() {
+    let dir = tempdir().unwrap();
+    let archive_root = dir.path().join("Archive");
+    let db_path = dir.path().join("journal.sqlite");
+    let service = RipService::new(Journal::open(&db_path).unwrap());
+
+    // 1. Storage full preflight blocks BEFORE writing anything (FR-13)
+    let mut drive = SimulatedDrive::from_fixture("sim-full", FixtureConfig::default());
+    let mut req = RipRequest::default_secure_flac(archive_root.clone());
+    req.simulated_free_bytes = Some(1024);
+    let err = service
+        .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        AppError::Publish(PublishError::InsufficientSpace { .. })
+    ));
+
+    // 2. Drive lock prevents concurrent jobs and app-initiated eject while reading (FR-01, PRD §3)
+    {
+        let _guard = service.locks().try_lock("sim-full").unwrap();
+        assert!(matches!(
+            service.locks().try_lock("sim-full"),
+            Err(AppError::DriveBusy(_))
+        ));
+        assert!(matches!(
+            service.safe_eject(&mut drive),
+            Err(AppError::EjectBlockedWhileReading(_))
+        ));
+    }
+    assert!(service.safe_eject(&mut drive).is_ok());
+
+    // 3. Symlink redirection inside destination tree is rejected (ADR-08 §1)
+    #[cfg(unix)]
+    {
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&archive_root).unwrap();
+        std::os::unix::fs::symlink(&outside, archive_root.join("escape")).unwrap();
+        let sym_err =
+            resolve_safe_destination(&archive_root, Path::new("escape"), Path::new("01.flac"))
+                .unwrap_err();
+        assert!(matches!(sym_err, PublishError::UnsafePath(_)));
+    }
+
+    // 4. Journal downgrade protection (ADR-08)
+    let future_db = dir.path().join("future.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&future_db).unwrap();
+        conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+    assert!(matches!(
+        Journal::open(&future_db),
+        Err(JournalError::DowngradeRejected { found: 99, .. })
+    ));
+
+    // 5. Privacy diagnostic export strips home paths (PRD §7)
+    let mut drive_diag = SimulatedDrive::from_fixture("sim-diag", FixtureConfig::default());
+    let mut req_ok = RipRequest::default_secure_flac(archive_root.clone());
+    req_ok.dry_run_no_publish = true;
+    let out = service
+        .run_rip(
+            &mut drive_diag,
+            &req_ok,
+            &ExtractionControl::default(),
+            None,
+        )
+        .unwrap();
+    let mut m = out.manifest;
+    m.warnings
+        .push("Error reading /Users/alice/Music/test.flac".into());
+    let diag = export_sanitized_diagnostics(&m);
+    assert!(!diag.contains("/Users/alice"));
+    assert!(diag.contains("<HOME>/Music/test.flac"));
+
+    // 6. clear_history removes journal records without touching user files
+    service.journal().clear_history().unwrap();
+    assert!(service.journal().list_jobs().unwrap().is_empty());
+}
