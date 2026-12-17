@@ -3,10 +3,10 @@ use rcr_app::{
 };
 use rcr_audio::AudioCodec;
 use rcr_core::{
-    AccurateRipStatus, AlbumMetadata, DiscSnapshot, Drive, DriveProfile, ExtractionMode,
-    ExtractionResult, FileValidationOutcome, NamingTemplate, ProblemRange, ReleaseCandidate,
-    ReverificationRecord, RipManifestV1, TrackNumber, format_track_time, musicbrainz_disc_id,
-    plan_album_paths,
+    AccurateRipStatus, AlbumMetadata, DiscSnapshot, Drive, DriveProfile, EventKind, ExtractionMode,
+    ExtractionResult, FileValidationOutcome, JobEvent, NamingTemplate, ProblemRange,
+    ReleaseCandidate, ReverificationRecord, RipManifestV1, TrackNumber, format_track_time,
+    musicbrainz_disc_id, plan_album_paths,
 };
 use rcr_drive::{
     DiscoveredDrive, ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
@@ -28,6 +28,14 @@ pub enum AppScreen {
 pub enum ThemeMode {
     Dark,
     Light,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InlineEditTarget {
+    AlbumTitle,
+    AlbumArtist,
+    TrackTitle(usize),
+    TrackArtist(usize),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +114,7 @@ pub struct DesktopController {
     pub undo_stack: Vec<AlbumMetadata>,
     pub release_candidates: Vec<ReleaseCandidate>,
     pub pending_discard_confirmation: bool,
+    pub active_edit: Option<(InlineEditTarget, String)>,
 
     pub track_rows: Vec<TrackRowState>,
     pub focused_row: usize,
@@ -154,6 +163,7 @@ impl DesktopController {
             undo_stack: Vec::new(),
             release_candidates: Vec::new(),
             pending_discard_confirmation: false,
+            active_edit: None,
             track_rows: Vec::new(),
             focused_row: 0,
             is_ripping: false,
@@ -340,6 +350,182 @@ impl DesktopController {
         req.offline = self.offline_mode;
         req.dry_run_no_publish = dry_run_no_publish;
         req
+    }
+
+    /// Apply a live 10 Hz `JobEvent` streamed from the background extraction worker (ADR-01).
+    pub fn apply_live_event(&mut self, ev: &JobEvent) {
+        match &ev.kind {
+            EventKind::JobStarted => {
+                self.active_phase_label = "Reading".into();
+                self.album_progress_pct = 1;
+            }
+            EventKind::TrackPhaseChanged { phase } => {
+                self.active_phase_label = format!("{phase:?}");
+                if let Some(tn) = ev.track
+                    && let Some(row) = self.track_rows.iter_mut().find(|r| r.number == tn)
+                {
+                    row.extraction_badge = format!("{phase:?}");
+                }
+            }
+            EventKind::Progress {
+                phase,
+                track_sectors_done,
+                track_sectors_total,
+                album_sectors_done,
+                album_sectors_total,
+                attempts,
+                ..
+            } => {
+                self.active_phase_label = format!("{phase:?}");
+                if *album_sectors_total > 0 {
+                    self.album_progress_pct = ((*album_sectors_done as u64 * 100)
+                        / *album_sectors_total as u64)
+                        .min(99) as u8;
+                }
+                if let Some(tn) = ev.track
+                    && let Some(row) = self.track_rows.iter_mut().find(|r| r.number == tn)
+                {
+                    if *track_sectors_total > 0 {
+                        row.progress_pct = ((*track_sectors_done as u64 * 100)
+                            / *track_sectors_total as u64)
+                            .min(100) as u8;
+                    }
+                    row.attempts = *attempts;
+                }
+            }
+            EventKind::TrackCompleted { result, retries } => {
+                if let Some(tn) = ev.track
+                    && let Some(row) = self.track_rows.iter_mut().find(|r| r.number == tn)
+                {
+                    row.progress_pct = 100;
+                    row.attempts = row.attempts.max(1 + *retries);
+                    row.extraction_badge = result.display_label().into();
+                }
+            }
+            EventKind::Warning { message } => {
+                self.status_banner = message.clone();
+            }
+            EventKind::JobFinished { phase, .. } => {
+                self.active_phase_label = format!("{phase:?}");
+            }
+        }
+    }
+
+    pub fn begin_inline_edit(&mut self, target: InlineEditTarget) {
+        let initial = match target {
+            InlineEditTarget::AlbumTitle => self
+                .metadata
+                .as_ref()
+                .map(|m| m.album.value.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::AlbumArtist => self
+                .metadata
+                .as_ref()
+                .map(|m| m.album_artist.value.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::TrackTitle(idx) => self
+                .track_rows
+                .get(idx)
+                .map(|r| r.title.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::TrackArtist(idx) => self
+                .track_rows
+                .get(idx)
+                .map(|r| r.artist.clone())
+                .unwrap_or_default(),
+        };
+        self.active_edit = Some((target, initial));
+    }
+
+    pub fn push_edit_text(&mut self, text: &str) {
+        if let Some((_, ref mut buf)) = self.active_edit {
+            buf.push_str(text);
+        }
+    }
+
+    pub fn backspace_edit_text(&mut self) {
+        if let Some((_, ref mut buf)) = self.active_edit {
+            buf.pop();
+        }
+    }
+
+    pub fn cancel_inline_edit(&mut self) {
+        self.active_edit = None;
+    }
+
+    pub fn commit_inline_edit(&mut self) -> bool {
+        let Some((target, value)) = self.active_edit.take() else {
+            return false;
+        };
+        match target {
+            InlineEditTarget::AlbumTitle => self.edit_album_title(value),
+            InlineEditTarget::AlbumArtist => {
+                if let Some(ref mut meta) = self.metadata {
+                    self.undo_stack.push(meta.clone());
+                    meta.album_artist.set_manual(value);
+                }
+            }
+            InlineEditTarget::TrackTitle(idx) => {
+                if let Some(tn) = self.track_rows.get(idx).map(|r| r.number) {
+                    self.edit_track_title(tn, value);
+                }
+            }
+            InlineEditTarget::TrackArtist(idx) => {
+                if let Some(tn) = self.track_rows.get(idx).map(|r| r.number) {
+                    if let Some(ref mut meta) = self.metadata {
+                        self.undo_stack.push(meta.clone());
+                        if let Some(t) = meta.tracks.iter_mut().find(|t| t.number == tn) {
+                            t.artist.set_manual(value.clone());
+                        }
+                    }
+                    if let Some(row) = self.track_rows.get_mut(idx) {
+                        row.artist = value;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Load and pre-validate a local cover art image (FR-12). Invalid images return Err and leave audio/metadata intact.
+    pub fn load_local_cover_art(&mut self, path: &Path) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("failed to read cover file: {e}"))?;
+        let cover = rcr_providers::validate_cover_art_bytes(
+            &bytes,
+            format!(
+                "local:{}",
+                path.file_name().and_then(|s| s.to_str()).unwrap_or("cover")
+            ),
+        )
+        .map_err(|e| e.to_string())?;
+        if let Some(ref mut meta) = self.metadata {
+            self.undo_stack.push(meta.clone());
+            meta.cover_art = Some(cover);
+            self.status_banner = "Cover art validated and attached".into();
+        }
+        Ok(())
+    }
+
+    pub fn remove_cover_art(&mut self) {
+        if let Some(ref mut meta) = self.metadata {
+            self.undo_stack.push(meta.clone());
+            meta.cover_art = None;
+            self.status_banner = "Cover art removed".into();
+        }
+    }
+
+    pub fn select_release_candidate(&mut self, index: usize) -> bool {
+        let Some(cand) = self.release_candidates.get(index).cloned() else {
+            return false;
+        };
+        self.preview_release_candidate(&cand);
+        self.status_banner = format!(
+            "Applied release: {} — {} ({}, locked edits preserved)",
+            cand.artist,
+            cand.title,
+            cand.country.as_deref().unwrap_or("?")
+        );
+        true
     }
 
     /// Apply a completed background `RipOutcome` back onto the UI controller state.

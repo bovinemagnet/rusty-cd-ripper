@@ -4575,12 +4575,15 @@ dependencies = [
 name = "rcr-desktop"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "gpui",
  "gpui_platform",
+ "image",
  "rcr-app",
  "rcr-audio",
  "rcr-core",
  "rcr-drive",
+ "rcr-providers",
  "serde_json",
  "tempfile",
 ]

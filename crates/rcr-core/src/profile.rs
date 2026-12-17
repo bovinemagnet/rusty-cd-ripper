@@ -94,6 +94,17 @@ pub enum OffsetSource {
     ManualDeclaration,
 }
 
+impl OffsetSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Unknown => "unknown",
+            Self::MeasuredZero => "measured_zero",
+            Self::Calibrated => "calibrated",
+            Self::ManualDeclaration => "manual_declaration",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OffsetCorrection {

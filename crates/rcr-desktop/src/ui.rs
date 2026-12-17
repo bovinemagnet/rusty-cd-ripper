@@ -1,8 +1,10 @@
-use crate::controller::{AppScreen, DesktopController, ThemeMode};
+use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMode};
 use gpui::{Context, FocusHandle, Focusable, KeyDownEvent, Window, div, prelude::*, px, rgb};
 use rcr_app::{Journal, RipService};
-use rcr_core::ExtractionMode;
+use rcr_core::{ExtractionMode, JobEvent};
 use std::sync::atomic::Ordering;
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// Main GPUI desktop view for Rusty CD Ripper (PRD §3, ADR-01).
 /// Performs all optical I/O and encoding on a background executor so the GPUI thread never blocks.
@@ -28,6 +30,34 @@ impl RustyCdRipperView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        // When inline-editing a metadata field, route typing to the edit buffer!
+        if self.controller.active_edit.is_some() {
+            match ev.keystroke.key.as_str() {
+                "enter" => {
+                    self.controller.commit_inline_edit();
+                    cx.notify();
+                }
+                "escape" => {
+                    self.controller.cancel_inline_edit();
+                    cx.notify();
+                }
+                "backspace" => {
+                    self.controller.backspace_edit_text();
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(ref ch) = ev.keystroke.key_char
+                        && !ev.keystroke.modifiers.control
+                        && !ev.keystroke.modifiers.platform
+                    {
+                        self.controller.push_edit_text(ch);
+                        cx.notify();
+                    }
+                }
+            }
+            return;
+        }
+
         match ev.keystroke.key.as_str() {
             "up" => {
                 self.controller.move_focus_up();
@@ -55,6 +85,9 @@ impl RustyCdRipperView {
                 self.controller.undo_metadata_edit();
                 cx.notify();
             }
+            "r" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
+                self.start_background_rip(cx);
+            }
             _ => {}
         }
     }
@@ -78,7 +111,7 @@ impl RustyCdRipperView {
             .store(false, Ordering::SeqCst);
         self.controller.control.pause.store(false, Ordering::SeqCst);
         self.controller.active_phase_label = "Reading (background worker)".into();
-        self.controller.album_progress_pct = 5;
+        self.controller.album_progress_pct = 0;
         self.controller.status_banner = format!(
             "Extracting from {} in {:?} mode...",
             self.controller.active_drive_id, self.controller.mode
@@ -86,31 +119,65 @@ impl RustyCdRipperView {
 
         let req = self.controller.build_rip_request(false);
         let ctrl = self.controller.control.clone();
+        let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
         cx.notify();
 
-        // ADR-01: Run optical I/O, encoding, and verification on background executor — NEVER block GPUI thread!
+        // ADR-01: Dedicated background worker for optical I/O & encoding, streaming <= 10 Hz JobEvents to UI!
         cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
+            let worker_handle = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let wh_clone = worker_handle.clone();
+            cx.background_executor()
                 .spawn(async move {
-                    let journal = Journal::open_in_memory()?;
-                    let svc = RipService::new(journal);
-                    svc.run_rip(drive.as_mut(), &req, &ctrl, None)
+                    let res = (|| {
+                        let journal = Journal::open_in_memory()?;
+                        let svc = RipService::new(journal);
+                        let mut cb = |ev: &JobEvent| {
+                            let _ = ev_tx.send(ev.clone());
+                        };
+                        svc.run_rip(drive.as_mut(), &req, &ctrl, Some(&mut cb))
+                    })();
+                    *wh_clone.lock().unwrap() = Some(res);
                 })
-                .await;
+                .detach();
 
-            let _ = this.update(cx, |view, cx| {
-                match result {
-                    Ok(outcome) => view.controller.finish_background_extraction(outcome),
-                    Err(e) => {
-                        view.controller.is_ripping = false;
-                        view.controller.is_paused = false;
-                        view.controller.active_phase_label = "Failed".into();
-                        view.controller.status_banner = format!("Extraction failed: {e}");
-                    }
+            let result_opt;
+            loop {
+                while let Ok(ev) = ev_rx.try_recv() {
+                    let _ = this.update(cx, |view, cx| {
+                        view.controller.apply_live_event(&ev);
+                        cx.notify();
+                    });
                 }
-                cx.notify();
-            });
+                if let Some(res) = worker_handle.lock().unwrap().take() {
+                    result_opt = Some(res);
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+            }
+
+            while let Ok(ev) = ev_rx.try_recv() {
+                let _ = this.update(cx, |view, cx| {
+                    view.controller.apply_live_event(&ev);
+                    cx.notify();
+                });
+            }
+
+            if let Some(result) = result_opt {
+                let _ = this.update(cx, |view, cx| {
+                    match result {
+                        Ok(outcome) => view.controller.finish_background_extraction(outcome),
+                        Err(e) => {
+                            view.controller.is_ripping = false;
+                            view.controller.is_paused = false;
+                            view.controller.active_phase_label = "Failed".into();
+                            view.controller.status_banner = format!("Extraction failed: {e}");
+                        }
+                    }
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -680,7 +747,24 @@ impl Render for RustyCdRipperView {
                     .collect::<Vec<_>>()
                     .join(" + ");
 
-                let sidebar = div()
+                let cover_label = self
+                    .controller
+                    .metadata
+                    .as_ref()
+                    .and_then(|m| m.cover_art.as_ref())
+                    .map(|c| format!("Cover: {} ({}x{})", c.mime_type, c.width, c.height))
+                    .unwrap_or_else(|| "Cover: none".into());
+                let edit_banner = self.controller.active_edit.as_ref().map(|(t, buf)| {
+                    format!("Editing {:?}: \"{buf}_\" (Enter=save, Esc=cancel)", t)
+                });
+                let preview_first = self
+                    .controller
+                    .output_preview_paths()
+                    .into_iter()
+                    .next()
+                    .unwrap_or_else(|| "(no tracks selected)".into());
+
+                let mut sidebar = div()
                     .w(px(280.0))
                     .p_3()
                     .bg(rgb(surface))
@@ -690,12 +774,36 @@ impl Render for RustyCdRipperView {
                     .flex_col()
                     .gap_2()
                     .child(div().text_base().child("Album & Extraction Settings"))
-                    .child(div().child(format!("Album: {album_title}")))
-                    .child(div().child(format!("Artist: {album_artist}")))
+                    .child(
+                        div()
+                            .id("edit-album-title")
+                            .child(format!("Album: {album_title} [edit]"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::AlbumTitle);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("edit-album-artist")
+                            .child(format!("Artist: {album_artist} [edit]"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::AlbumArtist);
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().text_color(rgb(muted)).child(cover_label))
                     .child(div().text_color(rgb(muted)).child(format!(
                         "Archive: {}",
                         self.controller.archive_root.display()
                     )))
+                    .child(
+                        div()
+                            .text_color(rgb(muted))
+                            .child(format!("Preview: {preview_first}")),
+                    )
                     .child(
                         div()
                             .id("btn-mode")
@@ -731,11 +839,20 @@ impl Render for RustyCdRipperView {
                         "Phase: {} ({}%)",
                         self.controller.active_phase_label, self.controller.album_progress_pct
                     )))
-                    .child(
+                    .child(div().text_color(rgb(muted)).child(
+                        "Keys: ↑/↓ focus, Space select, Enter expand, Cmd+R rip, Cmd+Z undo",
+                    ));
+
+                if let Some(banner) = edit_banner {
+                    sidebar = sidebar.child(
                         div()
-                            .text_color(rgb(muted))
-                            .child("Keys: ↑/↓ focus, Space select, Enter expand, Esc cancel"),
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(accent))
+                            .text_color(rgb(0xFFFFFF))
+                            .child(banner),
                     );
+                }
 
                 // Central track table with SEPARATE Extraction, Reference, and File Check columns (PRD §5)
                 let mut table = div().flex_1().p_3().flex().flex_col().gap_2().child(

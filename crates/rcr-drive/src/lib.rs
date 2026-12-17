@@ -7,6 +7,7 @@ pub mod macos;
 pub mod platform;
 pub mod probe;
 pub mod simulator;
+pub mod windows;
 
 pub use extractor::{ExtractError, ExtractionControl, TrackExtractionOutcome, TrackExtractor};
 pub use platform::{
@@ -14,7 +15,10 @@ pub use platform::{
     build_mmc_read_toc_cdb, discover_system_drives, open_system_drive,
     unqualified_physical_profile,
 };
-pub use probe::{DriveProbeReport, plan_cache_eviction_range, run_readonly_drive_probe};
+pub use probe::{
+    DriveProbeReport, calibrate_offset_against_reference, plan_cache_eviction_range,
+    run_readonly_drive_probe,
+};
 pub use simulator::{
     FaultKind, FixtureConfig, GeneratorKind, GuardConfig, ScriptedFault, SimulatedDrive,
 };

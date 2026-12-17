@@ -127,3 +127,76 @@ pub fn plan_cache_eviction_range(
     }
     None
 }
+
+/// Detect exact signed sample offset `k` (in stereo sample frames, range `[-max_offset, +max_offset]`)
+/// by matching raw sectors read from `drive` against a known canonical reference PCM buffer (FR-03, ADR-02).
+///
+/// Output frame `i` equals raw frame `i + k`.
+/// Returns `Some(OffsetCorrection::Known { frames: k, source: MeasuredZero | Calibrated, .. })`
+/// only when a UNIQUE exact match exists (never guesses on silence or repeating patterns!).
+pub fn calibrate_offset_against_reference(
+    drive: &mut dyn Drive,
+    anchor_lba: Lba,
+    reference_frames: &[[i16; 2]],
+    reference_start_lba: Lba,
+    max_offset_frames: i32,
+) -> Result<Option<rcr_core::OffsetCorrection>, DriveError> {
+    let snapshot = drive.inspect()?;
+    let req = ReadRequest {
+        request_id: 950_001,
+        start_lba: anchor_lba,
+        sector_count: 1,
+        expected_generation: snapshot.media_generation,
+        deadline_ms: 10_000,
+        flags: ReadFlags::default(),
+    };
+    let obs = drive.read_once(req)?;
+    let raw_frames =
+        rcr_core::le_bytes_to_frames(&obs.data).map_err(|e| DriveError::Fatal(e.to_string()))?;
+    if raw_frames.len() != rcr_core::FRAMES_PER_SECTOR {
+        return Err(DriveError::ShortTransfer {
+            expected: rcr_core::BYTES_PER_SECTOR,
+            actual: obs.data.len(),
+        });
+    }
+
+    let anchor_abs_frame = (anchor_lba.0 as i64) * (rcr_core::FRAMES_PER_SECTOR as i64);
+    let ref_base_frame = (reference_start_lba.0 as i64) * (rcr_core::FRAMES_PER_SECTOR as i64);
+    let mut matches: Vec<i32> = Vec::new();
+
+    for k in -max_offset_frames..=max_offset_frames {
+        // Since raw[j] = reference[j - k], raw sector at `anchor_abs_frame` corresponds to
+        // reference frames starting at `anchor_abs_frame - k`.
+        let ref_rel = (anchor_abs_frame - k as i64) - ref_base_frame;
+        if ref_rel < 0 {
+            continue;
+        }
+        let start_idx = ref_rel as usize;
+        let end_idx = start_idx + rcr_core::FRAMES_PER_SECTOR;
+        if end_idx > reference_frames.len() {
+            continue;
+        }
+        if reference_frames[start_idx..end_idx] == raw_frames[..] {
+            matches.push(k);
+            if matches.len() > 1 {
+                // Ambiguous (e.g., silence or repeating pattern) — refuse to guess!
+                return Ok(None);
+            }
+        }
+    }
+
+    if let [k] = matches.as_slice() {
+        let source = if *k == 0 {
+            rcr_core::OffsetSource::MeasuredZero
+        } else {
+            rcr_core::OffsetSource::Calibrated
+        };
+        Ok(Some(rcr_core::OffsetCorrection::Known {
+            frames: *k,
+            source,
+            calibrated_utc: Some(Utc::now()),
+        }))
+    } else {
+        Ok(None)
+    }
+}

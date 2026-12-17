@@ -217,7 +217,68 @@ fn gpui_headless_window_renders_all_four_screens_and_keyboard_controls(
         v.controller.cycle_mode();
         v.controller.cycle_lossless_format();
         assert!(v.controller.can_eject());
+
+        // Exercise inline metadata edit + commit + undo + live JobEvent progress updates
+        v.controller
+            .begin_inline_edit(rcr_desktop::InlineEditTarget::AlbumTitle);
+        v.controller.push_edit_text(" Deluxe");
+        assert!(v.controller.commit_inline_edit());
+        assert!(
+            v.controller
+                .metadata
+                .as_ref()
+                .unwrap()
+                .album
+                .value
+                .ends_with(" Deluxe")
+        );
+        v.controller.apply_live_event(&rcr_core::JobEvent {
+            job_id: "j1".into(),
+            media_generation: 1,
+            seq: 1,
+            timestamp_utc: chrono::Utc::now(),
+            track: Some(TrackNumber::new(1).unwrap()),
+            kind: rcr_core::EventKind::Progress {
+                phase: rcr_core::JobPhase::Reading,
+                track_sectors_done: 225,
+                track_sectors_total: 450,
+                album_sectors_done: 225,
+                album_sectors_total: 900,
+                attempts: 1,
+                speed_x: Some(8.0),
+                elapsed_ms: 1000,
+                eta_ms: Some(3000),
+            },
+        });
+        assert_eq!(v.controller.album_progress_pct, 25);
+        assert_eq!(v.controller.track_rows[0].progress_pct, 50);
         cx.notify();
     });
     cx.run_until_parked();
+}
+
+#[test]
+fn desktop_cover_art_validates_png_and_rejects_corrupt_file_without_affecting_metadata() {
+    let dir = tempdir().unwrap();
+    let mut ctrl =
+        DesktopController::new(Journal::open_in_memory().unwrap(), dir.path().to_path_buf());
+    ctrl.load_default_simulator();
+
+    // Corrupt cover file rejected without mutating metadata
+    let bad_path = dir.path().join("bad.jpg");
+    std::fs::write(&bad_path, b"not-an-image").unwrap();
+    assert!(ctrl.load_local_cover_art(&bad_path).is_err());
+    assert!(ctrl.metadata.as_ref().unwrap().cover_art.is_none());
+
+    // Valid PNG cover accepted, then removable
+    let good_path = dir.path().join("cover.png");
+    let img = image::RgbImage::from_pixel(4, 4, image::Rgb([12, 34, 56]));
+    img.save(&good_path).unwrap();
+    ctrl.load_local_cover_art(&good_path).unwrap();
+    let cover = ctrl.metadata.as_ref().unwrap().cover_art.as_ref().unwrap();
+    assert_eq!(cover.mime_type, "image/png");
+    assert_eq!((cover.width, cover.height), (4, 4));
+
+    ctrl.remove_cover_art();
+    assert!(ctrl.metadata.as_ref().unwrap().cover_art.is_none());
 }

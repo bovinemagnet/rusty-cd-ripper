@@ -885,7 +885,7 @@ impl RipService {
                     None
                 },
                 offset_units: "stereo_sample_frames".into(),
-                offset_source: format!("{:?}", profile.offset.source()).to_lowercase(),
+                offset_source: profile.offset.source().as_str().into(),
                 cache_policy: profile.caps.cache_policy.label().into(),
                 qualified_for_secure: profile.qualified_for_secure(),
             },

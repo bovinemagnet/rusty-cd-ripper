@@ -191,6 +191,10 @@ enum Commands {
         #[arg(long, value_delimiter = ',')]
         tracks: Option<Vec<u8>>,
         #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        resume: Option<String>,
+        #[arg(long)]
         offline: bool,
         #[arg(long)]
         json: bool,
@@ -594,7 +598,7 @@ fn run(cli: Cli) -> u8 {
             req.targets = build_targets(format, None);
             req.offline = offline || true;
             req.dry_run_no_publish = dry_run;
-            execute_rip(&mut drv, &req, json, events)
+            execute_rip(&mut drv, &req, None, json, events)
         }
 
         Commands::Rip {
@@ -606,11 +610,13 @@ fn run(cli: Cli) -> u8 {
             output,
             portable_output,
             tracks,
+            db,
+            resume,
             offline,
             json,
             events,
         } => {
-            let mut drv = match open_drive(&drive, fixture.as_ref()) {
+            let drv = match open_drive(&drive, fixture.as_ref()) {
                 Ok(d) => d,
                 Err((code, msg)) => {
                     eprintln!("error: {msg}");
@@ -638,8 +644,12 @@ fn run(cli: Cli) -> u8 {
             req.targets = build_targets(format, mp3.map(Into::into));
             req.portable_root = portable_output;
             req.selected_tracks = selected_tracks;
+            req.resume_job_id = resume;
             req.offline = offline;
-            execute_rip(drv.as_mut(), &req, json, events)
+
+            // Load persisted per-drive calibration profile matching exact hardware/firmware/bridge key (FR-03)
+            let mut active_drive = apply_saved_profile_if_present(drv, db.as_deref());
+            execute_rip(active_drive.as_mut(), &req, db.as_deref(), json, events)
         }
 
         Commands::Verify {
@@ -710,8 +720,61 @@ fn run(cli: Cli) -> u8 {
     }
 }
 
-fn execute_rip(drive: &mut dyn Drive, req: &RipRequest, json: bool, events: bool) -> u8 {
-    let journal = match Journal::open_in_memory() {
+struct ProfileOverrideDrive {
+    inner: Box<dyn Drive>,
+    profile: rcr_core::DriveProfile,
+}
+
+impl Drive for ProfileOverrideDrive {
+    fn id(&self) -> &str {
+        self.inner.id()
+    }
+    fn profile(&self) -> rcr_core::DriveProfile {
+        self.profile.clone()
+    }
+    fn inspect(&mut self) -> Result<rcr_core::DiscSnapshot, DriveError> {
+        self.inner.inspect()
+    }
+    fn read_once(
+        &mut self,
+        req: rcr_core::ReadRequest,
+    ) -> Result<rcr_core::Observation, DriveError> {
+        self.inner.read_once(req)
+    }
+    fn eject(&mut self) -> Result<(), DriveError> {
+        self.inner.eject()
+    }
+}
+
+fn apply_saved_profile_if_present(drive: Box<dyn Drive>, db: Option<&Path>) -> Box<dyn Drive> {
+    let Some(db_path) = db else {
+        return drive;
+    };
+    let Ok(journal) = Journal::open(db_path) else {
+        return drive;
+    };
+    let key = drive.profile().key.canonical_id();
+    if let Ok(Some(saved)) = journal.get_drive_profile(&key) {
+        return Box::new(ProfileOverrideDrive {
+            inner: drive,
+            profile: saved,
+        });
+    }
+    drive
+}
+
+fn execute_rip(
+    drive: &mut dyn Drive,
+    req: &RipRequest,
+    db: Option<&Path>,
+    json: bool,
+    events: bool,
+) -> u8 {
+    let journal = match db {
+        Some(p) => Journal::open(p),
+        None => Journal::open_in_memory(),
+    };
+    let journal = match journal {
         Ok(j) => j,
         Err(e) => {
             eprintln!("error: {e}");

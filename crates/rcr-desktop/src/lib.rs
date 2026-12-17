@@ -4,7 +4,7 @@ pub mod controller;
 pub mod ui;
 
 pub use controller::{
-    AppScreen, DesktopController, ThemeMode, TrackRowState,
+    AppScreen, DesktopController, InlineEditTarget, ThemeMode, TrackRowState,
     summarize_manifest_prioritizing_problems,
 };
 pub use ui::RustyCdRipperView;

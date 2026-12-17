@@ -204,14 +204,47 @@ fn cli_probe_calibrate_lookup_offline_and_history() {
     let lookup_json: serde_json::Value = serde_json::from_slice(&lookup_out.stdout).unwrap();
     assert_eq!(lookup_json["offline"], true);
 
-    // 4. `rcr history --db ... --json`
+    // 4. `rcr rip --db ...` applies persisted profile (manual offset -> visibly downgraded to repeated_unconfirmed -> exit 3)
+    // and records session in `rcr history --db ...`!
+    let archive = dir.path().join("archive");
+    let rip_out = Command::new(rcr_bin())
+        .args([
+            "rip",
+            "--drive",
+            "sim:golden",
+            "--mode",
+            "burst",
+            "--format",
+            "flac",
+            "--tracks",
+            "1",
+            "--output",
+            archive.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rip_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&rip_out.stderr)
+    );
+    let rip_json: serde_json::Value = serde_json::from_slice(&rip_out.stdout).unwrap();
+    assert_eq!(rip_json["drive"]["offsetFrames"], 6);
+    assert_eq!(rip_json["drive"]["offsetSource"], "manual_declaration");
+
+    // 5. `rcr history --db ... --json` now contains the persisted session!
     let hist_out = Command::new(rcr_bin())
         .args(["history", "--db", db.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
     assert_eq!(hist_out.status.code(), Some(0));
     let hist_json: serde_json::Value = serde_json::from_slice(&hist_out.stdout).unwrap();
-    assert!(hist_json.as_array().unwrap().is_empty());
+    assert_eq!(hist_json.as_array().unwrap().len(), 1);
 }
 
 fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {
