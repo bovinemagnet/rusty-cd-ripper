@@ -1,14 +1,19 @@
 use rcr_core::{
-    AudioTrackLayout, BYTES_PER_SECTOR, C2Availability, CachePolicy, DiscSnapshot, Drive,
-    DriveError, EvidenceIndependence, ExtractionMode, ExtractionResult, Lba, NextAction,
-    Observation, ProblemCause, ProblemOutcome, ProblemRange, ReadFlags, ReadRequest,
-    SectorEvidence, SectorPolicy, SecurePolicyConfig, SecureSectorPolicy, coalesce_problem_ranges,
-    plan_offset_read, sha256_hex, trim_raw_sector_bytes,
+    AudioTrackLayout, BYTES_PER_FRAME, BYTES_PER_SECTOR, C2Availability, CachePolicy, DiscSnapshot,
+    Drive, DriveError, EvidenceIndependence, ExtractionMode, ExtractionResult, Lba, NextAction,
+    Observation, OffsetReadPlan, ProblemCause, ProblemOutcome, ProblemRange, ReadFlags,
+    ReadRequest, SectorEvidence, SectorPolicy, SecurePolicyConfig, SecureSectorPolicy,
+    StreamingSha256, coalesce_problem_ranges, plan_offset_read,
 };
 use std::collections::BTreeMap;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use tempfile::NamedTempFile;
 use thiserror::Error;
+
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Error)]
 pub enum ExtractError {
@@ -16,6 +21,8 @@ pub enum ExtractError {
     Drive(#[from] DriveError),
     #[error("unit calculation error: {0}")]
     Unit(#[from] rcr_core::UnitError),
+    #[error("spool I/O error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -36,20 +43,80 @@ impl ExtractionControl {
     }
 }
 
+/// Summary of an individual Test & Copy cycle (ADR-04 §7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CycleSummary {
+    pub cycle: u32,
+    pub result: ExtractionResult,
+    pub pcm_sha256: Option<String>,
+    pub retries: u32,
+    pub min_independent_reads: u32,
+}
+
 #[derive(Debug, Clone)]
 pub struct TrackExtractionOutcome {
     pub result: ExtractionResult,
-    pub pcm_bytes: Option<Vec<u8>>,
+    /// Private bounded-RAM disk spool containing canonical trimmed PCM bytes (auto-cleaned on Drop).
+    pub pcm_spool: Option<Arc<NamedTempFile>>,
+    pub pcm_byte_len: Option<u64>,
     pub pcm_sha256: Option<String>,
     pub min_independent_reads: u32,
     pub retries: u32,
     pub recovered: Vec<ProblemRange>,
     pub unresolved: Vec<ProblemRange>,
     pub test_and_copy_match: Option<bool>,
+    pub cycle_summaries: Vec<CycleSummary>,
     pub warnings: Vec<String>,
 }
 
+impl TrackExtractionOutcome {
+    pub fn has_pcm(&self) -> bool {
+        self.pcm_spool.is_some()
+    }
+
+    /// Stream canonical trimmed PCM bytes from the private disk spool in bounded chunks.
+    pub fn stream_pcm_chunks<E, F>(&self, chunk_bytes: usize, mut on_chunk: F) -> Result<(), E>
+    where
+        F: FnMut(&[u8]) -> Result<(), E>,
+        E: From<std::io::Error>,
+    {
+        let Some(ref spool) = self.pcm_spool else {
+            return Err(E::from(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no PCM spool present on extraction outcome",
+            )));
+        };
+        let mut f = File::open(spool.path())?;
+        let aligned_chunk = (chunk_bytes.max(BYTES_PER_FRAME) / BYTES_PER_FRAME) * BYTES_PER_FRAME;
+        let mut buf = vec![0u8; aligned_chunk];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            on_chunk(&buf[..n])?;
+        }
+        Ok(())
+    }
+
+    /// Convenience helper (primarily for tests) to read the spooled PCM bytes into memory.
+    pub fn read_pcm_bytes(&self) -> Option<Vec<u8>> {
+        let spool = self.pcm_spool.as_ref()?;
+        std::fs::read(spool.path()).ok()
+    }
+}
+
 pub type ProgressCallback<'a> = &'a mut dyn FnMut(u32, u32, u32, bool);
+
+/// Compact 4-byte per-sector state keeping an 80-minute track under ~1.5 MiB RAM (PRD §7 Resources; ADR-04 §1).
+/// Only disputed/failing/unconfirmed sectors are promoted to full `SectorEvidence` in a sparse `BTreeMap`.
+#[derive(Debug, Clone, Copy, Default)]
+struct CompactSectorState {
+    has_pass_a_bytes: bool,
+    indep_clean_votes: u8,
+    unqual_clean_votes: u8,
+    disputed: bool,
+}
 
 /// Core track extraction engine implementing Secure Policy v1, Burst, and Test & Copy (ADR-04).
 pub struct TrackExtractor {
@@ -94,28 +161,68 @@ impl TrackExtractor {
                 self.extract_secure_cycle(drive, snapshot, track, control, &mut progress)
             }
             ExtractionMode::TestAndCopy => {
-                // ADR-04 §7: Two fresh complete Secure cycles with fresh read provenance.
+                // ADR-04 §7: Two fresh complete Secure cycles into two separate disk spools with monotonic progress.
+                let mut pass1_cb = |done: u32, total: u32, attempts: u32, retrying: bool| {
+                    if let Some(cb) = progress.as_mut() {
+                        cb(done / 2, total, attempts, retrying);
+                    }
+                };
+                let mut p1_opt: Option<ProgressCallback<'_>> = Some(&mut pass1_cb);
                 let pass1 =
-                    self.extract_secure_cycle(drive, snapshot, track, control, &mut progress)?;
+                    self.extract_secure_cycle(drive, snapshot, track, control, &mut p1_opt)?;
                 if !pass1.result.is_publishable_pcm() {
                     return Ok(pass1);
                 }
+
+                let mut pass2_cb = |done: u32, total: u32, attempts: u32, retrying: bool| {
+                    if let Some(cb) = progress.as_mut() {
+                        cb(total / 2 + done / 2, total, attempts, retrying);
+                    }
+                };
+                let mut p2_opt: Option<ProgressCallback<'_>> = Some(&mut pass2_cb);
                 let pass2 =
-                    self.extract_secure_cycle(drive, snapshot, track, control, &mut progress)?;
+                    self.extract_secure_cycle(drive, snapshot, track, control, &mut p2_opt)?;
                 if !pass2.result.is_publishable_pcm() {
                     return Ok(pass2);
                 }
 
                 let same_hash = pass1.pcm_sha256 == pass2.pcm_sha256;
-                let same_len = pass1.pcm_bytes.as_ref().map(Vec::len)
-                    == pass2.pcm_bytes.as_ref().map(Vec::len);
+                let same_len = pass1.pcm_byte_len == pass2.pcm_byte_len;
+                let same_bytes = if same_hash && same_len {
+                    match (&pass1.pcm_spool, &pass2.pcm_spool) {
+                        (Some(s1), Some(s2)) => files_equal_streaming(s1.path(), s2.path())?,
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+
+                let cycle_summaries = vec![
+                    CycleSummary {
+                        cycle: 1,
+                        result: pass1.result,
+                        pcm_sha256: pass1.pcm_sha256.clone(),
+                        retries: pass1.retries,
+                        min_independent_reads: pass1.min_independent_reads,
+                    },
+                    CycleSummary {
+                        cycle: 2,
+                        result: pass2.result,
+                        pcm_sha256: pass2.pcm_sha256.clone(),
+                        retries: pass2.retries,
+                        min_independent_reads: pass2.min_independent_reads,
+                    },
+                ];
 
                 let mut warnings = pass1.warnings;
                 warnings.extend(pass2.warnings);
                 let mut recovered = pass1.recovered;
                 recovered.extend(pass2.recovered);
 
-                if same_hash && same_len {
+                // Drop pass1 spool immediately after streaming byte comparison!
+                drop(pass1.pcm_spool);
+
+                if same_hash && same_len && same_bytes {
                     let combined_result = match (pass1.result, pass2.result) {
                         (ExtractionResult::SecureLocal, ExtractionResult::SecureLocal) => {
                             ExtractionResult::SecureLocal
@@ -128,7 +235,8 @@ impl TrackExtractor {
                     };
                     Ok(TrackExtractionOutcome {
                         result: combined_result,
-                        pcm_bytes: pass2.pcm_bytes,
+                        pcm_spool: pass2.pcm_spool,
+                        pcm_byte_len: pass2.pcm_byte_len,
                         pcm_sha256: pass2.pcm_sha256,
                         min_independent_reads: pass1
                             .min_independent_reads
@@ -137,6 +245,7 @@ impl TrackExtractor {
                         recovered,
                         unresolved: Vec::new(),
                         test_and_copy_match: Some(true),
+                        cycle_summaries,
                         warnings,
                     })
                 } else {
@@ -146,7 +255,8 @@ impl TrackExtractor {
                     );
                     Ok(TrackExtractionOutcome {
                         result: ExtractionResult::Unresolved,
-                        pcm_bytes: None,
+                        pcm_spool: None,
+                        pcm_byte_len: None,
                         pcm_sha256: None,
                         min_independent_reads: pass1
                             .min_independent_reads
@@ -161,6 +271,7 @@ impl TrackExtractor {
                             outcome: ProblemOutcome::Unresolved,
                         }],
                         test_and_copy_match: Some(false),
+                        cycle_summaries,
                         warnings,
                     })
                 }
@@ -192,7 +303,14 @@ impl TrackExtractor {
             .window_sectors
             .min(profile.caps.max_sectors_per_read.max(1));
 
-        let mut raw_bytes = Vec::with_capacity((total_sectors as usize) * BYTES_PER_SECTOR);
+        // Stream directly into a private disk spool with exact on-the-fly offset trimming (O(1) RAM!).
+        let mut pcm_spool = NamedTempFile::new()?;
+        let mut sha = StreamingSha256::new();
+        let trim_start_bytes = (plan.trim_leading_frames as u64) * (BYTES_PER_FRAME as u64);
+        let output_bytes = (plan.output_frames as u64) * (BYTES_PER_FRAME as u64);
+        let trim_end_bytes = trim_start_bytes + output_bytes;
+        let mut raw_offset: u64 = 0;
+
         let mut cursor = plan.raw_start_lba.0;
         let end = plan.raw_end_lba_exclusive.0;
         let mut done = 0u32;
@@ -223,7 +341,19 @@ impl TrackExtractor {
                             1,
                         ));
                     }
-                    raw_bytes.extend_from_slice(&obs.data);
+                    let chunk_start = raw_offset;
+                    let chunk_end = raw_offset + (obs.data.len() as u64);
+                    let overlap_start = chunk_start.max(trim_start_bytes);
+                    let overlap_end = chunk_end.min(trim_end_bytes);
+                    if overlap_start < overlap_end {
+                        let s = (overlap_start - chunk_start) as usize;
+                        let e = (overlap_end - chunk_start) as usize;
+                        let trimmed_slice = &obs.data[s..e];
+                        pcm_spool.as_file_mut().write_all(trimmed_slice)?;
+                        sha.update(trimmed_slice);
+                    }
+                    raw_offset = chunk_end;
+
                     cursor += count as i32;
                     done += count;
                     if let Some(cb) = progress.as_mut() {
@@ -244,8 +374,8 @@ impl TrackExtractor {
             }
         }
 
-        let trimmed = trim_raw_sector_bytes(&raw_bytes, &plan)?.to_vec();
-        let sha = sha256_hex(&trimmed);
+        pcm_spool.as_file_mut().flush()?;
+        let sha_hex = sha.finalize_hex();
         let mut warnings =
             vec!["Burst mode uses a single pass with no local secure consensus claim".into()];
         if track.flags.pre_emphasis == rcr_core::TriState::True {
@@ -256,13 +386,15 @@ impl TrackExtractor {
         }
         Ok(TrackExtractionOutcome {
             result: ExtractionResult::Burst,
-            pcm_bytes: Some(trimmed),
-            pcm_sha256: Some(sha),
+            pcm_spool: Some(Arc::new(pcm_spool)),
+            pcm_byte_len: Some(output_bytes),
+            pcm_sha256: Some(sha_hex),
             min_independent_reads: 0,
             retries: 0,
             recovered: Vec::new(),
             unresolved: Vec::new(),
             test_and_copy_match: None,
+            cycle_summaries: Vec::new(),
             warnings,
         })
     }
@@ -330,9 +462,13 @@ impl TrackExtractor {
             }
         }
 
-        let mut evidence_map: BTreeMap<Lba, SectorEvidence> = (raw_start..raw_end)
-            .map(|lba| (Lba(lba), SectorEvidence::new(Lba(lba))))
-            .collect();
+        // Private raw spool file on disk (Pass A writes sequentially; Pass B compares window-by-window;
+        // Recovery patches any disputed sectors in-place). Zero full-track RAM allocation!
+        let mut pass_a_spool = tempfile::tempfile()?;
+        pass_a_spool.set_len((total_sectors as u64) * (BYTES_PER_SECTOR as u64))?;
+
+        let mut states = vec![CompactSectorState::default(); total_sectors as usize];
+        let mut disputed_map: BTreeMap<Lba, SectorEvidence> = BTreeMap::new();
 
         let max_read = profile.caps.max_sectors_per_read.max(1);
         let payload_window = self.config.window_sectors.min(max_read);
@@ -341,7 +477,7 @@ impl TrackExtractor {
             .overlap_sectors
             .min(payload_window.saturating_sub(1));
 
-        // --- PASS A: Sequential read with overlap check ---
+        // --- PASS A: Sequential read with overlap verification -> stream to `pass_a_spool` ---
         let mut prev_tail: BTreeMap<Lba, Vec<u8>> = BTreeMap::new();
         let mut cursor = raw_start;
         let mut done_a = 0u32;
@@ -377,26 +513,33 @@ impl TrackExtractor {
 
             match drive.read_once(req) {
                 Ok(obs) => {
-                    if let Err(interrupted) = self.ingest_window_observation(
+                    self.ingest_pass_a_window(
                         &obs,
                         Lba(cursor),
                         effective_payload,
-                        &mut evidence_map,
+                        raw_start,
+                        &mut states,
+                        &mut disputed_map,
+                        &mut pass_a_spool,
                         &mut prev_tail,
                         independent_available,
-                    ) {
-                        return Ok(*interrupted);
-                    }
+                    )?;
                 }
                 Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
                     return Ok(interrupted_outcome(Lba(cursor), Lba(raw_end)));
                 }
                 Err(_) => {
-                    // Window failed; record failure on payload sectors so recovery splits down to individual sectors!
-                    for lba in cursor..(cursor + effective_payload as i32) {
-                        if let Some(ev) = evidence_map.get_mut(&Lba(lba)) {
-                            ev.record_read_failure(ProblemCause::ReadFailure, 1);
-                        }
+                    for lba_i32 in cursor..(cursor + effective_payload as i32) {
+                        let lba = Lba(lba_i32);
+                        let idx = (lba_i32 - raw_start) as usize;
+                        let ev = promote_to_disputed(
+                            lba,
+                            raw_start,
+                            &mut states[idx],
+                            &mut disputed_map,
+                            &mut pass_a_spool,
+                        )?;
+                        ev.record_read_failure(ProblemCause::ReadFailure, 1);
                     }
                 }
             }
@@ -408,10 +551,10 @@ impl TrackExtractor {
             }
         }
 
-        // --- PASS B: Separate read schedule (with eviction if required) ---
-        if requires_eviction
-            && independent_available
-            && let Err(err_outcome) = self.perform_cache_eviction(
+        // --- PASS B: Separate read schedule (with validated cache eviction if required) ---
+        let mut pass_b_independent = independent_available;
+        if requires_eviction && independent_available {
+            match self.perform_cache_eviction(
                 drive,
                 snapshot,
                 Lba(raw_start),
@@ -421,11 +564,21 @@ impl TrackExtractor {
                 eviction_sectors_needed,
                 max_read,
                 control,
-            )
-        {
-            return Ok(*err_outcome);
+            ) {
+                Ok(true) => {}
+                Ok(false) => {
+                    pass_b_independent = false;
+                    independent_available = false;
+                    warnings.push(
+                        "Cache eviction could not read enough disjoint sectors before Pass B; downgrading Pass B from independent to repeated_unconfirmed"
+                            .into(),
+                    );
+                }
+                Err(err_outcome) => return Ok(*err_outcome),
+            }
         }
 
+        let mut pass_a_window_buf = vec![0u8; (payload_window as usize) * BYTES_PER_SECTOR];
         let mut cursor_b = raw_start;
         let mut done_b = 0u32;
         while cursor_b < raw_end {
@@ -449,26 +602,33 @@ impl TrackExtractor {
 
             match drive.read_once(req) {
                 Ok(obs) => {
-                    let mut dummy_tail = BTreeMap::new();
-                    if let Err(interrupted) = self.ingest_window_observation(
+                    self.ingest_pass_b_window(
                         &obs,
                         Lba(cursor_b),
                         payload_len,
-                        &mut evidence_map,
-                        &mut dummy_tail,
-                        independent_available,
-                    ) {
-                        return Ok(*interrupted);
-                    }
+                        raw_start,
+                        &mut states,
+                        &mut disputed_map,
+                        &mut pass_a_spool,
+                        &mut pass_a_window_buf,
+                        pass_b_independent,
+                    )?;
                 }
                 Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
                     return Ok(interrupted_outcome(Lba(cursor_b), Lba(raw_end)));
                 }
                 Err(_) => {
-                    for lba in cursor_b..(cursor_b + payload_len as i32) {
-                        if let Some(ev) = evidence_map.get_mut(&Lba(lba)) {
-                            ev.record_read_failure(ProblemCause::ReadFailure, 1);
-                        }
+                    for lba_i32 in cursor_b..(cursor_b + payload_len as i32) {
+                        let lba = Lba(lba_i32);
+                        let idx = (lba_i32 - raw_start) as usize;
+                        let ev = promote_to_disputed(
+                            lba,
+                            raw_start,
+                            &mut states[idx],
+                            &mut disputed_map,
+                            &mut pass_a_spool,
+                        )?;
+                        ev.record_read_failure(ProblemCause::ReadFailure, 1);
                     }
                 }
             }
@@ -480,22 +640,48 @@ impl TrackExtractor {
             }
         }
 
-        // --- RECOVERY PHASE: Per-sector evaluation & isolated rereads ---
+        // --- RECOVERY PHASE: Fast-path clean consensus; isolated rereads only for disputed/unsatisfied sectors ---
         let mut policy = SecureSectorPolicy {
             config: self.config.clone(),
             independent_rereads_available: independent_available,
             requires_eviction,
         };
 
-        let mut accepted_raw = Vec::with_capacity((total_sectors as usize) * BYTES_PER_SECTOR);
         let mut problem_entries: BTreeMap<Lba, (ProblemCause, u32, ProblemOutcome)> =
             BTreeMap::new();
         let mut total_retries = 0u32;
         let mut min_independent = u32::MAX;
         let mut any_unresolved = false;
+        let required_clean = self.config.clean_required_votes.min(u8::MAX as u32) as u8;
 
-        for lba_i32 in raw_start..raw_end {
+        for (idx, state_ref) in states.iter_mut().enumerate().take(total_sectors as usize) {
+            let lba_i32 = raw_start + idx as i32;
             let lba = Lba(lba_i32);
+            let st = *state_ref;
+
+            // O(1) fast path: clean matching Pass A & Pass B bytes already stored in `pass_a_spool`!
+            if !st.disputed && st.has_pass_a_bytes {
+                if policy.independent_rereads_available && st.indep_clean_votes >= required_clean {
+                    min_independent = min_independent.min(st.indep_clean_votes as u32);
+                    continue;
+                }
+                if !policy.independent_rereads_available
+                    && st.indep_clean_votes.saturating_add(st.unqual_clean_votes) >= required_clean
+                {
+                    min_independent = min_independent.min(st.indep_clean_votes as u32);
+                    continue;
+                }
+            }
+
+            // Ensure this sector is in `disputed_map` for full SecureSectorPolicy evaluation.
+            promote_to_disputed(
+                lba,
+                raw_start,
+                state_ref,
+                &mut disputed_map,
+                &mut pass_a_spool,
+            )?;
+
             loop {
                 if control.is_cancelled() {
                     return Ok(cancelled_outcome());
@@ -503,13 +689,13 @@ impl TrackExtractor {
                 control.wait_while_paused();
 
                 let action = {
-                    let ev = evidence_map.get(&lba).expect("sector exists");
+                    let ev = disputed_map.get(&lba).expect("sector promoted");
                     policy.next(ev)
                 };
 
                 match action {
                     NextAction::Accept(bytes) => {
-                        let ev = evidence_map.get(&lba).expect("sector exists");
+                        let ev = disputed_map.get(&lba).expect("sector promoted");
                         let indep_votes = ev
                             .candidates
                             .iter()
@@ -528,15 +714,19 @@ impl TrackExtractor {
                                 ),
                             );
                         }
-                        accepted_raw.extend_from_slice(&bytes);
+                        // Patch winning sector bytes directly into `pass_a_spool` at this sector's slot!
+                        write_sector_to_spool(&mut pass_a_spool, idx, &bytes)?;
+                        // Reclaim RAM immediately once this disputed sector is resolved!
+                        disputed_map.remove(&lba);
                         break;
                     }
                     NextAction::Unresolved(cause) => {
-                        let ev = evidence_map.get(&lba).expect("sector exists");
+                        let ev = disputed_map.get(&lba).expect("sector promoted");
                         any_unresolved = true;
                         min_independent = 0;
                         problem_entries
                             .insert(lba, (cause, ev.attempts, ProblemOutcome::Unresolved));
+                        disputed_map.remove(&lba);
                         break;
                     }
                     NextAction::Reread {
@@ -550,9 +740,9 @@ impl TrackExtractor {
                             cb(done, total_sectors, total_retries + 2, true);
                         }
 
-                        if require_eviction
-                            && independent_available
-                            && let Err(err_outcome) = self.perform_cache_eviction(
+                        let mut reread_independent = independent_available;
+                        if require_eviction && independent_available {
+                            match self.perform_cache_eviction(
                                 drive,
                                 snapshot,
                                 target_lba,
@@ -562,9 +752,18 @@ impl TrackExtractor {
                                 eviction_sectors_needed,
                                 max_read,
                                 control,
-                            )
-                        {
-                            return Ok(*err_outcome);
+                            ) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    reread_independent = false;
+                                    policy.independent_rereads_available = false;
+                                    let msg = "Cache eviction could not read enough disjoint sectors during recovery; downgrading reread from independent to repeated_unconfirmed";
+                                    if !warnings.iter().any(|w| w == msg) {
+                                        warnings.push(msg.into());
+                                    }
+                                }
+                                Err(err_outcome) => return Ok(*err_outcome),
+                            }
                         }
 
                         // Individual sector reread (ADR-04 §3)
@@ -582,9 +781,8 @@ impl TrackExtractor {
 
                         match drive.read_once(req) {
                             Ok(obs) => {
-                                let independence =
-                                    classify_independence(&obs, independent_available);
-                                let ev = evidence_map.get_mut(&target_lba).unwrap();
+                                let independence = classify_independence(&obs, reread_independent);
+                                let ev = disputed_map.get_mut(&target_lba).unwrap();
                                 if obs.data.len() != BYTES_PER_SECTOR {
                                     ev.record_observation(
                                         &obs.data,
@@ -607,13 +805,13 @@ impl TrackExtractor {
                                 return Ok(interrupted_outcome(target_lba, Lba(raw_end)));
                             }
                             Err(DriveError::Timeout(_)) => {
-                                evidence_map
+                                disputed_map
                                     .get_mut(&target_lba)
                                     .unwrap()
                                     .record_read_failure(ProblemCause::ReadFailure, 1_000);
                             }
                             Err(_) => {
-                                evidence_map
+                                disputed_map
                                     .get_mut(&target_lba)
                                     .unwrap()
                                     .record_read_failure(ProblemCause::ReadFailure, 1);
@@ -639,19 +837,21 @@ impl TrackExtractor {
         if any_unresolved {
             return Ok(TrackExtractionOutcome {
                 result: ExtractionResult::Unresolved,
-                pcm_bytes: None,
+                pcm_spool: None,
+                pcm_byte_len: None,
                 pcm_sha256: None,
                 min_independent_reads: 0,
                 retries: total_retries,
                 recovered,
                 unresolved,
                 test_and_copy_match: None,
+                cycle_summaries: Vec::new(),
                 warnings,
             });
         }
 
-        let trimmed = trim_raw_sector_bytes(&accepted_raw, &plan)?.to_vec();
-        let sha = sha256_hex(&trimmed);
+        // Stream canonical trimmed PCM from `pass_a_spool` into a clean `NamedTempFile` in 64 KiB chunks!
+        let (pcm_spool, output_bytes, sha_hex) = stream_trim_raw_spool(&mut pass_a_spool, &plan)?;
         let result = if !independent_available {
             ExtractionResult::RepeatedUnconfirmed
         } else if !recovered.is_empty() {
@@ -662,8 +862,9 @@ impl TrackExtractor {
 
         Ok(TrackExtractionOutcome {
             result,
-            pcm_bytes: Some(trimmed),
-            pcm_sha256: Some(sha),
+            pcm_spool: Some(Arc::new(pcm_spool)),
+            pcm_byte_len: Some(output_bytes),
+            pcm_sha256: Some(sha_hex),
             min_independent_reads: if min_independent == u32::MAX {
                 0
             } else {
@@ -673,32 +874,37 @@ impl TrackExtractor {
             recovered,
             unresolved: Vec::new(),
             test_and_copy_match: None,
+            cycle_summaries: Vec::new(),
             warnings,
         })
     }
 
-    fn ingest_window_observation(
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_pass_a_window(
         &self,
         obs: &Observation,
         payload_start: Lba,
         payload_count: u32,
-        evidence_map: &mut BTreeMap<Lba, SectorEvidence>,
+        raw_start: i32,
+        states: &mut [CompactSectorState],
+        disputed_map: &mut BTreeMap<Lba, SectorEvidence>,
+        pass_a_spool: &mut File,
         prev_tail: &mut BTreeMap<Lba, Vec<u8>>,
         independent_available: bool,
-    ) -> Result<(), Box<TrackExtractionOutcome>> {
+    ) -> Result<(), ExtractError> {
         let expected_bytes = (obs.sector_count as usize) * BYTES_PER_SECTOR;
         if obs.data.len() != expected_bytes {
-            // Short/malformed transfer: mark payload sectors as short transfer (non-voting) so recovery splits them.
             for idx in 0..payload_count {
                 let lba = Lba(payload_start.0 + idx as i32);
-                if let Some(ev) = evidence_map.get_mut(&lba) {
-                    ev.record_observation(
-                        &[],
-                        false,
-                        EvidenceIndependence::NonVoting,
-                        obs.elapsed_ms,
-                    );
-                }
+                let sidx = (lba.0 - raw_start) as usize;
+                let ev = promote_to_disputed(
+                    lba,
+                    raw_start,
+                    &mut states[sidx],
+                    disputed_map,
+                    pass_a_spool,
+                )?;
+                ev.record_observation(&[], false, EvidenceIndependence::NonVoting, obs.elapsed_ms);
             }
             return Ok(());
         }
@@ -717,14 +923,24 @@ impl TrackExtractor {
                     && prev.as_slice() != slice
                 {
                     overlap_mismatch = true;
-                    if let Some(ev) = evidence_map.get_mut(&lba) {
-                        ev.mark_overlap_mismatch();
+                    if lba.0 >= raw_start {
+                        let sidx = (lba.0 - raw_start) as usize;
+                        if sidx < states.len() {
+                            let ev = promote_to_disputed(
+                                lba,
+                                raw_start,
+                                &mut states[sidx],
+                                disputed_map,
+                                pass_a_spool,
+                            )?;
+                            ev.mark_overlap_mismatch();
+                        }
                     }
                 }
             }
         }
 
-        // 2. Record payload sectors as observations
+        // 2. Write payload sectors sequentially into `pass_a_spool` & update compact state.
         let mut next_tail = BTreeMap::new();
         for idx in 0..obs.sector_count {
             let lba = Lba(obs.actual_start_lba.0 + idx as i32);
@@ -732,19 +948,48 @@ impl TrackExtractor {
                 &obs.data[(idx as usize) * BYTES_PER_SECTOR..(idx as usize + 1) * BYTES_PER_SECTOR];
 
             if lba >= payload_start && lba.0 < payload_start.0 + payload_count as i32 {
+                let sidx = (lba.0 - raw_start) as usize;
                 let c2_flag = obs.c2_availability == C2Availability::Available
                     && obs
                         .c2_sector_alerts
                         .get(idx as usize)
                         .copied()
                         .unwrap_or(false);
-                if let Some(ev) = evidence_map.get_mut(&lba) {
-                    if overlap_mismatch && lba == payload_start {
+
+                let boundary_mismatch = overlap_mismatch && lba == payload_start;
+                if boundary_mismatch
+                    || c2_flag
+                    || independence == EvidenceIndependence::NonVoting
+                    || states[sidx].disputed
+                {
+                    let ev = promote_to_disputed(
+                        lba,
+                        raw_start,
+                        &mut states[sidx],
+                        disputed_map,
+                        pass_a_spool,
+                    )?;
+                    if boundary_mismatch {
                         ev.mark_overlap_mismatch();
                     }
                     ev.record_observation(slice, c2_flag, independence, obs.elapsed_ms);
+                } else {
+                    write_sector_to_spool(pass_a_spool, sidx, slice)?;
+                    states[sidx].has_pass_a_bytes = true;
+                    match independence {
+                        EvidenceIndependence::Independent => {
+                            states[sidx].indep_clean_votes =
+                                states[sidx].indep_clean_votes.saturating_add(1);
+                        }
+                        EvidenceIndependence::RepeatedUnqualified => {
+                            states[sidx].unqual_clean_votes =
+                                states[sidx].unqual_clean_votes.saturating_add(1);
+                        }
+                        EvidenceIndependence::NonVoting => {}
+                    }
                 }
-                // Keep last `overlap_sectors` sectors for next window's overlap check
+
+                // Keep last `overlap_sectors` sectors for next window's overlap check (<= 8 KiB)
                 if (payload_start.0 + payload_count as i32) - lba.0
                     <= self.config.overlap_sectors as i32
                 {
@@ -753,6 +998,93 @@ impl TrackExtractor {
             }
         }
         *prev_tail = next_tail;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_pass_b_window(
+        &self,
+        obs: &Observation,
+        payload_start: Lba,
+        payload_count: u32,
+        raw_start: i32,
+        states: &mut [CompactSectorState],
+        disputed_map: &mut BTreeMap<Lba, SectorEvidence>,
+        pass_a_spool: &mut File,
+        pass_a_window_buf: &mut [u8],
+        pass_b_independent: bool,
+    ) -> Result<(), ExtractError> {
+        let expected_bytes = (obs.sector_count as usize) * BYTES_PER_SECTOR;
+        if obs.data.len() != expected_bytes {
+            for idx in 0..payload_count {
+                let lba = Lba(payload_start.0 + idx as i32);
+                let sidx = (lba.0 - raw_start) as usize;
+                let ev = promote_to_disputed(
+                    lba,
+                    raw_start,
+                    &mut states[sidx],
+                    disputed_map,
+                    pass_a_spool,
+                )?;
+                ev.record_observation(&[], false, EvidenceIndependence::NonVoting, obs.elapsed_ms);
+            }
+            return Ok(());
+        }
+
+        let independence = classify_independence(obs, pass_b_independent);
+        let first_sidx = (payload_start.0 - raw_start) as usize;
+        let window_byte_len = (payload_count as usize) * BYTES_PER_SECTOR;
+        pass_a_spool.seek(SeekFrom::Start(
+            (first_sidx as u64) * (BYTES_PER_SECTOR as u64),
+        ))?;
+        pass_a_spool.read_exact(&mut pass_a_window_buf[..window_byte_len])?;
+
+        for idx in 0..obs.sector_count {
+            let lba = Lba(obs.actual_start_lba.0 + idx as i32);
+            if lba >= payload_start && lba.0 < payload_start.0 + payload_count as i32 {
+                let rel_idx = (lba.0 - payload_start.0) as usize;
+                let sidx = first_sidx + rel_idx;
+                let pass_b_slice = &obs.data
+                    [(idx as usize) * BYTES_PER_SECTOR..(idx as usize + 1) * BYTES_PER_SECTOR];
+                let pass_a_slice = &pass_a_window_buf
+                    [rel_idx * BYTES_PER_SECTOR..(rel_idx + 1) * BYTES_PER_SECTOR];
+
+                let c2_flag = obs.c2_availability == C2Availability::Available
+                    && obs
+                        .c2_sector_alerts
+                        .get(idx as usize)
+                        .copied()
+                        .unwrap_or(false);
+
+                if !states[sidx].disputed
+                    && states[sidx].has_pass_a_bytes
+                    && !c2_flag
+                    && independence != EvidenceIndependence::NonVoting
+                    && pass_a_slice == pass_b_slice
+                {
+                    match independence {
+                        EvidenceIndependence::Independent => {
+                            states[sidx].indep_clean_votes =
+                                states[sidx].indep_clean_votes.saturating_add(1);
+                        }
+                        EvidenceIndependence::RepeatedUnqualified => {
+                            states[sidx].unqual_clean_votes =
+                                states[sidx].unqual_clean_votes.saturating_add(1);
+                        }
+                        EvidenceIndependence::NonVoting => {}
+                    }
+                } else {
+                    let ev = promote_to_disputed(
+                        lba,
+                        raw_start,
+                        &mut states[sidx],
+                        disputed_map,
+                        pass_a_spool,
+                    )?;
+                    ev.record_observation(pass_b_slice, c2_flag, independence, obs.elapsed_ms);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -768,7 +1100,7 @@ impl TrackExtractor {
         sectors_needed: u32,
         max_read: u32,
         control: &ExtractionControl,
-    ) -> Result<(), Box<TrackExtractionOutcome>> {
+    ) -> Result<bool, Box<TrackExtractionOutcome>> {
         let mut evicted = 0u32;
 
         // Read disjoint permitted audio sectors outside [target_start, target_end) until > cache_bound + margin.
@@ -795,8 +1127,11 @@ impl TrackExtractor {
                     flags: ReadFlags::default(),
                 };
                 match drive.read_once(req) {
-                    Ok(_) => {
+                    Ok(obs) if obs.data.len() == (count as usize) * BYTES_PER_SECTOR => {
                         evicted += count;
+                        cur += count as i32;
+                    }
+                    Ok(_) => {
                         cur += count as i32;
                     }
                     Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
@@ -808,7 +1143,94 @@ impl TrackExtractor {
                 }
             }
         }
-        Ok(())
+        Ok(evicted >= sectors_needed)
+    }
+}
+
+fn write_sector_to_spool(spool: &mut File, sector_idx: usize, bytes: &[u8]) -> std::io::Result<()> {
+    spool.seek(SeekFrom::Start(
+        (sector_idx as u64) * (BYTES_PER_SECTOR as u64),
+    ))?;
+    spool.write_all(bytes)
+}
+
+fn read_sector_from_spool(
+    spool: &mut File,
+    sector_idx: usize,
+) -> std::io::Result<[u8; BYTES_PER_SECTOR]> {
+    let mut buf = [0u8; BYTES_PER_SECTOR];
+    spool.seek(SeekFrom::Start(
+        (sector_idx as u64) * (BYTES_PER_SECTOR as u64),
+    ))?;
+    spool.read_exact(&mut buf)?;
+    Ok(buf)
+}
+
+fn promote_to_disputed<'a>(
+    lba: Lba,
+    raw_start: i32,
+    state: &mut CompactSectorState,
+    disputed_map: &'a mut BTreeMap<Lba, SectorEvidence>,
+    pass_a_spool: &mut File,
+) -> std::io::Result<&'a mut SectorEvidence> {
+    if let std::collections::btree_map::Entry::Vacant(e) = disputed_map.entry(lba) {
+        let mut ev = SectorEvidence::new(lba);
+        if state.has_pass_a_bytes {
+            let sidx = (lba.0 - raw_start) as usize;
+            let bytes = read_sector_from_spool(pass_a_spool, sidx)?;
+            for _ in 0..state.indep_clean_votes {
+                ev.record_observation(&bytes, false, EvidenceIndependence::Independent, 0);
+            }
+            for _ in 0..state.unqual_clean_votes {
+                ev.record_observation(&bytes, false, EvidenceIndependence::RepeatedUnqualified, 0);
+            }
+        }
+        state.disputed = true;
+        e.insert(ev);
+    }
+    Ok(disputed_map.get_mut(&lba).expect("sector just inserted"))
+}
+
+fn stream_trim_raw_spool(
+    raw_spool: &mut File,
+    plan: &OffsetReadPlan,
+) -> std::io::Result<(NamedTempFile, u64, String)> {
+    let trim_start_bytes = (plan.trim_leading_frames as u64) * (BYTES_PER_FRAME as u64);
+    let output_bytes = (plan.output_frames as u64) * (BYTES_PER_FRAME as u64);
+    raw_spool.seek(SeekFrom::Start(trim_start_bytes))?;
+
+    let mut out = NamedTempFile::new()?;
+    let mut sha = StreamingSha256::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut remaining = output_bytes;
+    while remaining > 0 {
+        let to_read = remaining.min(buf.len() as u64) as usize;
+        raw_spool.read_exact(&mut buf[..to_read])?;
+        out.as_file_mut().write_all(&buf[..to_read])?;
+        sha.update(&buf[..to_read]);
+        remaining -= to_read as u64;
+    }
+    out.as_file_mut().flush()?;
+    Ok((out, output_bytes, sha.finalize_hex()))
+}
+
+fn files_equal_streaming(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+    let mut fa = File::open(a)?;
+    let mut fb = File::open(b)?;
+    let mut ba = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut bb = vec![0u8; STREAM_CHUNK_BYTES];
+    loop {
+        let na = fa.read(&mut ba)?;
+        let nb = fb.read(&mut bb)?;
+        if na != nb {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+        if ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
     }
 }
 
@@ -849,7 +1271,8 @@ fn unavailable_edge_outcome(
     }
     TrackExtractionOutcome {
         result: ExtractionResult::Unresolved,
-        pcm_bytes: None,
+        pcm_spool: None,
+        pcm_byte_len: None,
         pcm_sha256: None,
         min_independent_reads: 0,
         retries: 0,
@@ -862,6 +1285,7 @@ fn unavailable_edge_outcome(
             outcome: ProblemOutcome::Unresolved,
         }],
         test_and_copy_match: None,
+        cycle_summaries: Vec::new(),
         warnings,
     }
 }
@@ -874,7 +1298,8 @@ fn unresolved_single_range(
 ) -> TrackExtractionOutcome {
     TrackExtractionOutcome {
         result: ExtractionResult::Unresolved,
-        pcm_bytes: None,
+        pcm_spool: None,
+        pcm_byte_len: None,
         pcm_sha256: None,
         min_independent_reads: 0,
         retries: 0,
@@ -887,6 +1312,7 @@ fn unresolved_single_range(
             outcome: ProblemOutcome::Unresolved,
         }],
         test_and_copy_match: None,
+        cycle_summaries: Vec::new(),
         warnings: vec![format!(
             "Unresolved range LBA {}..{}: {:?}",
             start.0, end.0, cause
@@ -897,7 +1323,8 @@ fn unresolved_single_range(
 fn interrupted_outcome(start: Lba, end: Lba) -> TrackExtractionOutcome {
     TrackExtractionOutcome {
         result: ExtractionResult::Interrupted,
-        pcm_bytes: None,
+        pcm_spool: None,
+        pcm_byte_len: None,
         pcm_sha256: None,
         min_independent_reads: 0,
         retries: 0,
@@ -910,6 +1337,7 @@ fn interrupted_outcome(start: Lba, end: Lba) -> TrackExtractionOutcome {
             outcome: ProblemOutcome::Unresolved,
         }],
         test_and_copy_match: None,
+        cycle_summaries: Vec::new(),
         warnings: vec!["Extraction interrupted by media change or drive disconnect".into()],
     }
 }
@@ -917,13 +1345,15 @@ fn interrupted_outcome(start: Lba, end: Lba) -> TrackExtractionOutcome {
 fn cancelled_outcome() -> TrackExtractionOutcome {
     TrackExtractionOutcome {
         result: ExtractionResult::Cancelled,
-        pcm_bytes: None,
+        pcm_spool: None,
+        pcm_byte_len: None,
         pcm_sha256: None,
         min_independent_reads: 0,
         retries: 0,
         recovered: Vec::new(),
         unresolved: Vec::new(),
         test_and_copy_match: None,
+        cycle_summaries: Vec::new(),
         warnings: vec!["Extraction cancelled by user".into()],
     }
 }

@@ -602,7 +602,21 @@ impl Drive for MacOsOpticalDrive {
         }
 
         let actual = (req.buffer_length as usize).min(buf.len());
-        let raw_toc = parse_apple_cdtoc_bytes(&buf[..actual])?;
+        let mut raw_toc = parse_apple_cdtoc_bytes(&buf[..actual])?;
+
+        // Best-effort MCN + per-track ISRC enrichment on first inspect of a new disc (FR-14).
+        let preliminary_fp = DiscLayout::from_raw_toc(raw_toc.clone())
+            .map(|l| l.toc_fingerprint)
+            .ok();
+        let is_new_disc = self.last_toc_fingerprint.as_deref() != preliminary_fp.as_deref();
+        if is_new_disc {
+            raw_toc.media_catalog_number = self.read_mcn();
+            for t in &mut raw_toc.tracks {
+                if t.kind == TrackKind::Audio {
+                    t.isrc = self.read_isrc(t.number.get());
+                }
+            }
+        }
 
         let layout = DiscLayout::from_raw_toc(raw_toc.clone()).map_err(|e| {
             DriveError::Unsupported(format!("invalid or unsupported disc layout: {e}"))

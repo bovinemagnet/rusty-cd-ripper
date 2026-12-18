@@ -555,6 +555,31 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
         .unwrap();
     let hist_json: serde_json::Value = serde_json::from_slice(&hist_after.stdout).unwrap();
     assert!(hist_json.as_array().unwrap().is_empty());
+
+    // `rcr eject` succeeds on simulated drive and `calibrate --source calibrated` without --reference-pcm is rejected!
+    let ej_out = Command::new(rcr_bin())
+        .args(["eject", "--drive", "sim:golden", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(ej_out.status.code(), Some(0));
+    let ej_json: serde_json::Value = serde_json::from_slice(&ej_out.stdout).unwrap();
+    assert_eq!(ej_json["ejected"], true);
+
+    let bad_cal = Command::new(rcr_bin())
+        .args([
+            "calibrate",
+            "--drive",
+            "sim:golden",
+            "--offset",
+            "6",
+            "--source",
+            "calibrated",
+            "--db",
+            db.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_cal.status.code(), Some(2));
 }
 
 fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {

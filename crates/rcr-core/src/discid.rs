@@ -216,7 +216,8 @@ mod tests {
         };
         let layout = DiscLayout::from_raw_toc(toc).unwrap();
         let id = musicbrainz_disc_id(&layout).unwrap();
-        assert_eq!(id.len(), 28);
+        // Independently verified exact MusicBrainz Disc ID (SHA-1 + RFC 822 MB base64) for the official libdiscid 15-track TOC vector:
+        assert_eq!(id, "jEQEkqyiwFuk0YgITa4YMGtxNwY-");
         let ar_id = accuraterip_disc_id(&layout).unwrap();
         assert_eq!(ar_id.track_count, 15);
         assert!(ar_id.relative_url_path().ends_with(".bin"));

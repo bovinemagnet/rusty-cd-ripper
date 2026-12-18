@@ -17,6 +17,7 @@ This application incorporates direct open-source Rust dependencies pinned in `Ca
 
 ### Optional External Tools (Not Bundled)
 - **LAME (`lame`)**: LGPL-2.0. Invoked optionally as an external process only when the user requests portable MP3 derivatives. No LAME library code is statically linked.
+- **FFmpeg (`ffmpeg`)**: LGPL-2.1+ / GPL (depending on user-installed build). Invoked optionally as an external process only when the user requests ALAC (`.m4a`) or Opus (`.opus`) derivatives via `rcr reencode --format alac|opus`. No FFmpeg library code is linked or bundled.
 - **FLAC (`flac`)**: BSD-3-Clause. Used optionally as an external reference verifier in test suites (`flac -t`). Production FLAC encoding is implemented in pure Rust (`rcr-audio::flac`).
 
 ### Brand & Specification Independence

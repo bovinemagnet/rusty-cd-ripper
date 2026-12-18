@@ -4,7 +4,7 @@ use gpui::{
     prelude::*, px, rgb,
 };
 use rcr_app::{Journal, RipService};
-use rcr_core::{ExtractionMode, JobEvent};
+use rcr_core::{Drive, ExtractionMode, JobEvent};
 use rcr_providers::{
     CoverArtClient, DEFAULT_CAA_BASE_URL, DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError,
     ProviderCache,
@@ -37,7 +37,7 @@ impl RustyCdRipperView {
     }
 
     fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        // When inline-editing a metadata field, route typing to the edit buffer!
+        // When inline-editing a metadata field, route typing, paste, and clear to the edit buffer!
         if self.controller.active_edit.is_some() {
             match ev.keystroke.key.as_str() {
                 "enter" => {
@@ -50,6 +50,29 @@ impl RustyCdRipperView {
                 "escape" => {
                     self.controller.cancel_inline_edit();
                     cx.notify();
+                }
+                "backspace"
+                    if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control =>
+                {
+                    if let Some((_, ref mut buf)) = self.controller.active_edit {
+                        buf.clear();
+                    }
+                    cx.notify();
+                }
+                "u" if ev.keystroke.modifiers.control => {
+                    if let Some((_, ref mut buf)) = self.controller.active_edit {
+                        buf.clear();
+                    }
+                    cx.notify();
+                }
+                "v" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
+                    if let Some(item) = cx.read_from_clipboard()
+                        && let Some(text) = item.text()
+                    {
+                        let single_line = text.replace(['\r', '\n'], " ");
+                        self.controller.push_edit_text(&single_line);
+                        cx.notify();
+                    }
                 }
                 "backspace" => {
                     self.controller.backspace_edit_text();
@@ -82,7 +105,12 @@ impl RustyCdRipperView {
                 cx.notify();
             }
             "enter" => {
-                self.controller.toggle_focused_expanded();
+                if self.controller.screen == AppScreen::FirstRun {
+                    let online = !self.controller.offline_mode;
+                    self.controller.acknowledge_first_run(online);
+                } else {
+                    self.controller.toggle_focused_expanded();
+                }
                 cx.notify();
             }
             "escape" => {
@@ -100,6 +128,57 @@ impl RustyCdRipperView {
             }
             "l" if ev.keystroke.modifiers.platform || ev.keystroke.modifiers.control => {
                 self.start_background_lookup(cx);
+            }
+            "1" => {
+                self.controller.screen = AppScreen::FirstRun;
+                cx.notify();
+            }
+            "2" => {
+                self.controller.screen = AppScreen::Workspace;
+                cx.notify();
+            }
+            "3" => {
+                self.controller.screen = AppScreen::Review;
+                cx.notify();
+            }
+            "4" => {
+                self.controller.screen = AppScreen::History;
+                cx.notify();
+            }
+            "m" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                self.controller.cycle_mode();
+                cx.notify();
+            }
+            "f" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                self.controller.cycle_lossless_format();
+                cx.notify();
+            }
+            "p" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                self.controller.cycle_portable_mp3_target();
+                cx.notify();
+            }
+            "d" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                self.start_background_cycle_drive(cx);
+            }
+            "e" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                if self.controller.screen == AppScreen::Workspace
+                    && !self.controller.track_rows.is_empty()
+                {
+                    let idx = self.controller.focused_row;
+                    self.controller
+                        .begin_inline_edit(InlineEditTarget::TrackTitle(idx));
+                    cx.notify();
+                }
+            }
+            "a" if !ev.keystroke.modifiers.platform && !ev.keystroke.modifiers.control => {
+                if self.controller.screen == AppScreen::Workspace
+                    && !self.controller.track_rows.is_empty()
+                {
+                    let idx = self.controller.focused_row;
+                    self.controller
+                        .begin_inline_edit(InlineEditTarget::TrackArtist(idx));
+                    cx.notify();
+                }
             }
             "tab" => {
                 self.controller.cycle_screen();
@@ -379,6 +458,7 @@ impl RustyCdRipperView {
         let req = self.controller.build_rip_request(false);
         let ctrl = self.controller.control.clone();
         let journal_path = self.controller.journal_path.clone();
+        let shared_locks = self.controller.drive_locks();
         let (ev_tx, ev_rx) = mpsc::channel::<JobEvent>();
         cx.notify();
 
@@ -393,7 +473,7 @@ impl RustyCdRipperView {
                             Some(path) => Journal::open(path)?,
                             None => Journal::open_in_memory()?,
                         };
-                        let svc = RipService::new(journal);
+                        let svc = RipService::with_locks(journal, shared_locks);
                         let mut cb = |ev: &JobEvent| {
                             let _ = ev_tx.send(ev.clone());
                         };
@@ -441,6 +521,489 @@ impl RustyCdRipperView {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    fn start_background_probe(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_ripping {
+            return;
+        }
+        let drv = match self.controller.open_active_drive() {
+            Ok(d) => d,
+            Err(e) => {
+                self.controller.status_banner = format!("Drive open failed: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        self.controller.status_banner = format!(
+            "Running guided read-only probe on {} (background)...",
+            self.controller.active_drive_id
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut d = drv;
+                    rcr_drive::run_readonly_drive_probe(d.as_mut())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(report) => view.controller.apply_probe_report(report),
+                    Err(e) => {
+                        view.controller.status_banner = format!("Drive probe failed: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_refresh_drives(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_ripping {
+            return;
+        }
+        let current_id = self.controller.active_drive_id.clone();
+        self.controller.status_banner = "Refreshing optical drives (background)...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let system = rcr_drive::discover_system_drives();
+                    let chosen_id = if system.iter().any(|d| d.id == current_id) {
+                        current_id
+                    } else {
+                        system
+                            .first()
+                            .map(|d| d.id.clone())
+                            .unwrap_or_else(|| "sim:golden".into())
+                    };
+                    let inspect_res =
+                        if let Some(sys) = system.iter().find(|d| d.id == chosen_id).cloned() {
+                            rcr_drive::open_system_drive(sys).and_then(|mut d| {
+                                let prof = d.profile();
+                                let snap = d.inspect()?;
+                                Ok((d.id().to_string(), prof, snap))
+                            })
+                        } else {
+                            let mut sim = rcr_drive::SimulatedDrive::from_fixture(
+                                chosen_id.clone(),
+                                rcr_drive::FixtureConfig::default(),
+                            );
+                            let prof = sim.profile();
+                            sim.inspect().map(|s| (sim.id().to_string(), prof, s))
+                        };
+                    (system, chosen_id, inspect_res)
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                let (system, chosen_id, inspect_res) = res;
+                view.controller.apply_refreshed_drives(system);
+                view.controller.active_drive_id = chosen_id;
+                match inspect_res {
+                    Ok((id, prof, snap)) => {
+                        if let Err(e) = view.controller.apply_loaded_snapshot(id, prof, snap) {
+                            view.controller.status_banner = format!("Drive inspect failed: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        view.controller.status_banner =
+                            format!("Drive {}: {e}", view.controller.active_drive_id);
+                        if matches!(e, rcr_core::DriveError::NoMedia) {
+                            view.controller.active_snapshot = None;
+                            view.controller.track_rows.clear();
+                            view.controller.metadata = None;
+                            view.controller.baseline_metadata = None;
+                            view.controller.release_candidates.clear();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_cycle_drive(&mut self, cx: &mut Context<Self>) {
+        if self.controller.available_drives.is_empty() || self.controller.is_ripping {
+            return;
+        }
+        let idx = self
+            .controller
+            .available_drives
+            .iter()
+            .position(|d| d == &self.controller.active_drive_id)
+            .unwrap_or(0);
+        let next_id = self.controller.available_drives
+            [(idx + 1) % self.controller.available_drives.len()]
+        .clone();
+        self.controller.active_drive_id = next_id.clone();
+        let sys_opt = self
+            .controller
+            .discovered_system_drives
+            .iter()
+            .find(|d| d.id == next_id)
+            .cloned();
+        self.controller.status_banner = format!("Inspecting {next_id} (background)...");
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if let Some(sys) = sys_opt {
+                        rcr_drive::open_system_drive(sys).and_then(|mut d| {
+                            let prof = d.profile();
+                            let snap = d.inspect()?;
+                            Ok((d.id().to_string(), prof, snap))
+                        })
+                    } else {
+                        let mut sim = rcr_drive::SimulatedDrive::from_fixture(
+                            next_id,
+                            rcr_drive::FixtureConfig::default(),
+                        );
+                        let prof = sim.profile();
+                        sim.inspect().map(|s| (sim.id().to_string(), prof, s))
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok((id, prof, snap)) => {
+                        if let Err(e) = view.controller.apply_loaded_snapshot(id, prof, snap) {
+                            view.controller.status_banner = format!("Drive inspect failed: {e}");
+                        }
+                    }
+                    Err(e) => {
+                        view.controller.status_banner =
+                            format!("Drive {}: {e}", view.controller.active_drive_id);
+                        if matches!(e, rcr_core::DriveError::NoMedia) {
+                            view.controller.active_snapshot = None;
+                            view.controller.track_rows.clear();
+                            view.controller.metadata = None;
+                            view.controller.baseline_metadata = None;
+                            view.controller.release_candidates.clear();
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_cdtext(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_ripping {
+            return;
+        }
+        let drv = match self.controller.open_active_drive() {
+            Ok(d) => d,
+            Err(e) => {
+                self.controller.status_banner = format!("CD-Text unavailable: {e}");
+                cx.notify();
+                return;
+            }
+        };
+        self.controller.status_banner = "Reading disc CD-Text (background)...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let d = drv;
+                    d.read_cdtext()
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Some(cdtext) => view.controller.apply_cdtext_preserving_locks(&cdtext),
+                    None => {
+                        view.controller.status_banner =
+                            "No CD-Text data found on this disc or drive".into();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_reverify_manifest(
+        &mut self,
+        manifest_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let journal_path = self.controller.journal_path.clone();
+        self.controller.status_banner = format!(
+            "Verifying saved lossless files offline: {} (background)...",
+            manifest_path.display()
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let journal = match journal_path.as_deref() {
+                        Some(p) => Journal::open(p)?,
+                        None => Journal::open_in_memory()?,
+                    };
+                    let svc = RipService::new(journal);
+                    svc.verify_manifest_offline(&manifest_path, true)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(rec) => {
+                        view.controller.status_banner = format!(
+                            "Offline reverification: all_passed={} ({} file(s) checked)",
+                            rec.all_passed,
+                            rec.entries.len()
+                        );
+                        view.controller.last_reverification = Some(rec);
+                    }
+                    Err(e) => {
+                        view.controller.status_banner = format!("Reverification unavailable: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_reencode_portable(&mut self, cx: &mut Context<Self>) {
+        let Some(mp) = self
+            .controller
+            .last_outcome
+            .as_ref()
+            .and_then(|o| o.manifest_path.clone())
+        else {
+            self.controller.status_banner =
+                "Portable MP3 unavailable: no published lossless manifest".into();
+            cx.notify();
+            return;
+        };
+        let preset = self.controller.portable_mp3_preset;
+        let portable_root = self.controller.portable_root.clone().unwrap_or_else(|| {
+            self.controller
+                .archive_root
+                .parent()
+                .unwrap_or(&self.controller.archive_root)
+                .join("Portable")
+        });
+        let meta = self.controller.metadata.clone();
+        let journal_path = self.controller.journal_path.clone();
+        self.controller.status_banner = format!(
+            "Re-encoding portable MP3 ({}) from verified lossless archive (background)...",
+            preset.label()
+        );
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let journal = match journal_path.as_deref() {
+                        Some(p) => Journal::open(p)?,
+                        None => Journal::open_in_memory()?,
+                    };
+                    let svc = RipService::new(journal);
+                    svc.reencode_portable_from_manifest(&mp, preset, &portable_root, meta.as_ref())
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(files) => {
+                        view.controller.status_banner = format!(
+                            "Created {} portable MP3 ({}) file(s) from verified lossless archive (zero disc reads)",
+                            files.len(),
+                            preset.label()
+                        );
+                    }
+                    Err(e) => {
+                        view.controller.status_banner = format!(
+                            "Portable MP3 unavailable (lossless archive intact): {e}"
+                        );
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_listening_advice(&mut self, cx: &mut Context<Self>) {
+        let Some(ref out) = self.controller.last_outcome else {
+            self.controller.status_banner =
+                "Listening advice unavailable: no completed archive".into();
+            cx.notify();
+            return;
+        };
+        let tracks: Vec<(rcr_core::TrackNumber, std::path::PathBuf)> = out
+            .manifest
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let art = t.artifacts.first()?;
+                let p = out.archive_dir.join(&art.relative_path);
+                p.exists().then_some((t.number, p))
+            })
+            .collect();
+        self.controller.status_banner =
+            "Running non-destructive listening advice (background)...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res: Result<Vec<(rcr_core::TrackNumber, rcr_audio::ListeningAdviceReport)>, rcr_audio::AudioError> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut results = Vec::new();
+                    for (tn, p) in tracks {
+                        let report = rcr_audio::analyze_lossless_file_listening_advice(&p)?;
+                        results.push((tn, report));
+                    }
+                    Ok(results)
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(results) => {
+                        view.controller.status_banner = format!(
+                            "Listening advice complete for {} track(s) (advisory only; archive PCM unmodified)",
+                            results.len()
+                        );
+                        view.controller.last_listening_advice = results;
+                    }
+                    Err(e) => {
+                        view.controller.status_banner = format!("Listening advice unavailable: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_replaygain(&mut self, cx: &mut Context<Self>) {
+        let Some(ref out) = self.controller.last_outcome else {
+            self.controller.status_banner = "ReplayGain unavailable: no completed archive".into();
+            cx.notify();
+            return;
+        };
+        let paths: Vec<(rcr_core::TrackNumber, std::path::PathBuf)> = out
+            .manifest
+            .tracks
+            .iter()
+            .filter_map(|t| {
+                let art = t.artifacts.first()?;
+                let p = out.archive_dir.join(&art.relative_path);
+                p.exists().then_some((t.number, p))
+            })
+            .collect();
+        self.controller.status_banner = "Computing ReplayGain 2.0 (background)...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res: Result<String, rcr_audio::AudioError> = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut all_energies = Vec::new();
+                    let mut album_peak = 0u16;
+                    let mut parts = Vec::new();
+                    for (tn, p) in paths {
+                        let (m, energies) = rcr_audio::measure_lossless_file_replaygain(&p)?;
+                        album_peak = album_peak.max(m.peak_sample);
+                        all_energies.extend(energies);
+                        parts.push(format!(
+                            "T{:02} {} (peak {})",
+                            tn.get(),
+                            m.gain_tag,
+                            m.peak_tag
+                        ));
+                    }
+                    let album = rcr_audio::finalize_from_energies(&all_energies, album_peak);
+                    Ok(format!(
+                        "Album {} (peak {}) | {}",
+                        album.gain_tag,
+                        album.peak_tag,
+                        parts.join(", ")
+                    ))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(summary) => {
+                        view.controller.last_replaygain_summary = Some(summary.clone());
+                        view.controller.status_banner = format!("ReplayGain 2.0: {summary}");
+                    }
+                    Err(e) => {
+                        view.controller.status_banner = format!("ReplayGain unavailable: {e}");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_single_image(&mut self, cx: &mut Context<Self>) {
+        let Some(mp) = self
+            .controller
+            .last_outcome
+            .as_ref()
+            .and_then(|o| o.manifest_path.clone())
+        else {
+            self.controller.status_banner =
+                "Single-image export unavailable: no published manifest".into();
+            cx.notify();
+            return;
+        };
+        let out_dir = self
+            .controller
+            .archive_root
+            .parent()
+            .unwrap_or(&self.controller.archive_root)
+            .join("Images")
+            .join(mp.parent().and_then(|p| p.file_name()).unwrap_or_default());
+        self.controller.status_banner =
+            "Building verified single-image FLAC + CUE (background)...".into();
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { rcr_audio::build_single_image_from_manifest(&mp, &out_dir) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match res {
+                    Ok(img_res) => {
+                        view.controller.last_single_image_path =
+                            Some(img_res.image_flac_path.clone());
+                        view.controller.status_banner = format!(
+                            "Built verified single-image FLAC + CUE ({} frames, PCM SHA-256 {}) at {}",
+                            img_res.total_frames,
+                            &img_res.combined_pcm_sha256[..12],
+                            img_res.image_flac_path.display()
+                        );
+                    }
+                    Err(e) => {
+                        view.controller.status_banner =
+                            format!("Single-image export unavailable: {e}");
+                    }
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -555,8 +1118,7 @@ impl RustyCdRipperView {
                                     .border_color(rgb(border))
                                     .child("Run Guided Read-Only Check")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        let _ = this.controller.probe_active_drive();
-                                        cx.notify();
+                                        this.start_background_probe(cx);
                                     })),
                             )
                             .child(
@@ -631,8 +1193,8 @@ impl RustyCdRipperView {
                                     .text_color(rgb(0xFFFFFF))
                                     .child("Proceed to Disc Workspace")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.controller.network_disclosure_acknowledged = true;
-                                        this.controller.screen = AppScreen::Workspace;
+                                        let online = !this.controller.offline_mode;
+                                        this.controller.acknowledge_first_run(online);
                                         cx.notify();
                                     })),
                             ),
@@ -716,20 +1278,18 @@ impl RustyCdRipperView {
                             .border_color(rgb(border))
                             .child("Verify Saved Files Offline")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                match this.controller.reverify_last_archive() {
-                                    Ok(rec) => {
-                                        this.controller.status_banner = format!(
-                                            "Offline reverification: all_passed={} ({} file(s) checked)",
-                                            rec.all_passed,
-                                            rec.entries.len()
-                                        );
-                                    }
-                                    Err(e) => {
-                                        this.controller.status_banner =
-                                            format!("Reverification unavailable: {e}");
-                                    }
+                                if let Some(mp) = this
+                                    .controller
+                                    .last_outcome
+                                    .as_ref()
+                                    .and_then(|o| o.manifest_path.clone())
+                                {
+                                    this.start_background_reverify_manifest(mp, cx);
+                                } else {
+                                    this.controller.status_banner =
+                                        "Reverification unavailable: no published manifest".into();
+                                    cx.notify();
                                 }
-                                cx.notify();
                             })),
                     )
                     .child(
@@ -759,31 +1319,35 @@ impl RustyCdRipperView {
                     )
                     .child(
                         div()
+                            .id("btn-review-mp3-preset")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(format!(
+                                "MP3 Preset: {}",
+                                self.controller.portable_mp3_preset.label()
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cycle_review_mp3_preset();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .id("btn-review-portable")
                             .px_3()
                             .py_1()
                             .rounded_md()
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Re-encode Portable MP3 (V0)")
+                            .child(format!(
+                                "Re-encode Portable MP3 ({})",
+                                self.controller.portable_mp3_preset.label()
+                            ))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                match this
-                                    .controller
-                                    .reencode_last_archive_to_portable(rcr_audio::Mp3Preset::V0)
-                                {
-                                    Ok(files) => {
-                                        this.controller.status_banner = format!(
-                                            "Created {} portable MP3 file(s) from verified lossless archive (zero disc reads)",
-                                            files.len()
-                                        );
-                                    }
-                                    Err(e) => {
-                                        this.controller.status_banner = format!(
-                                            "Portable MP3 unavailable (lossless archive intact): {e}"
-                                        );
-                                    }
-                                }
-                                cx.notify();
+                                this.start_background_reencode_portable(cx);
                             })),
                     )
                     .child(
@@ -796,13 +1360,7 @@ impl RustyCdRipperView {
                             .border_color(rgb(border))
                             .child("Run Listening Advice")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(e) =
-                                    this.controller.analyze_last_archive_listening_advice()
-                                {
-                                    this.controller.status_banner =
-                                        format!("Listening advice unavailable: {e}");
-                                }
-                                cx.notify();
+                                this.start_background_listening_advice(cx);
                             })),
                     )
                     .child(
@@ -815,11 +1373,7 @@ impl RustyCdRipperView {
                             .border_color(rgb(border))
                             .child("Compute ReplayGain 2.0")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(e) = this.controller.compute_last_archive_replaygain() {
-                                    this.controller.status_banner =
-                                        format!("ReplayGain unavailable: {e}");
-                                }
-                                cx.notify();
+                                this.start_background_replaygain(cx);
                             })),
                     )
                     .child(
@@ -832,11 +1386,7 @@ impl RustyCdRipperView {
                             .border_color(rgb(border))
                             .child("Export Single-Image FLAC+CUE")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if let Err(e) = this.controller.build_last_archive_single_image() {
-                                    this.controller.status_banner =
-                                        format!("Single-image export unavailable: {e}");
-                                }
-                                cx.notify();
+                                this.start_background_single_image(cx);
                             })),
                     )
                     .child(
@@ -1026,13 +1576,68 @@ impl RustyCdRipperView {
                     .child("No rip sessions recorded yet."),
             );
         } else {
-            for job in &self.controller.history {
+            for (hi, job) in self.controller.history.iter().enumerate() {
+                let job_id_resume = job.job_id.clone();
+                let archive_dir_open = std::path::PathBuf::from(&job.archive_dir);
+                let manifest_opt = job.manifest_path.as_ref().map(std::path::PathBuf::from);
+                let mut actions = div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id(("hist-resume", hi))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Resume")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.controller.prepare_resume_history_job(&job_id_resume);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id(("hist-open", hi))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Open Folder")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let _ = open_folder_in_os(&archive_dir_open);
+                                this.controller.status_banner =
+                                    format!("Opened {}", archive_dir_open.display());
+                                cx.notify();
+                            })),
+                    );
+                if let Some(mp) = manifest_opt {
+                    actions = actions.child(
+                        div()
+                            .id(("hist-verify", hi))
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Verify Offline")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.start_background_reverify_manifest(mp.clone(), cx);
+                            })),
+                    );
+                }
                 panel = panel.child(
                     div()
                         .p_2()
                         .bg(rgb(surface))
                         .border_1()
                         .border_color(rgb(border))
+                        .flex()
+                        .justify_between()
+                        .items_center()
+                        .gap_2()
                         .child(format!(
                             "{} | {} | {:?} | {:?} | complete={} | {}",
                             job.created_utc.to_rfc3339(),
@@ -1041,7 +1646,8 @@ impl RustyCdRipperView {
                             job.phase,
                             job.complete,
                             job.archive_dir
-                        )),
+                        ))
+                        .child(actions),
                 );
             }
         }
@@ -1090,8 +1696,7 @@ impl Render for RustyCdRipperView {
                             .border_color(rgb(border))
                             .child(format!("Drive: {}", self.controller.active_drive_id))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.cycle_drive();
-                                cx.notify();
+                                this.start_background_cycle_drive(cx);
                             })),
                     )
                     .child(
@@ -1104,9 +1709,7 @@ impl Render for RustyCdRipperView {
                             .border_color(rgb(border))
                             .child("Refresh")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.controller.refresh_drives();
-                                let _ = this.controller.load_active_drive();
-                                cx.notify();
+                                this.start_background_refresh_drives(cx);
                             })),
                     )
                     .child(
@@ -1447,6 +2050,75 @@ impl Render for RustyCdRipperView {
                             .gap_2()
                             .child(
                                 div()
+                                    .id("edit-orig-date")
+                                    .child(format!(
+                                        "Orig: {} [edit]",
+                                        self.controller
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.original_date.value.as_str())
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("—")
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .begin_inline_edit(InlineEditTarget::OriginalDate);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("edit-disc-num")
+                                    .child(format!(
+                                        "Disc {}/{} [edit]",
+                                        self.controller
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.disc_number)
+                                            .unwrap_or(1),
+                                        self.controller
+                                            .metadata
+                                            .as_ref()
+                                            .map(|m| m.disc_total)
+                                            .unwrap_or(1)
+                                    ))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .begin_inline_edit(InlineEditTarget::DiscNumber);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(div().id("edit-disc-total").child("[total]").on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.controller
+                                        .begin_inline_edit(InlineEditTarget::DiscTotal);
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .id("edit-edition")
+                            .child(format!(
+                                "Edition: {} [edit]",
+                                self.controller
+                                    .metadata
+                                    .as_ref()
+                                    .and_then(|m| m.edition_suffix.as_deref())
+                                    .unwrap_or("—")
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::EditionSuffix);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                div()
                                     .id("btn-toggle-compilation")
                                     .px_2()
                                     .py_1()
@@ -1488,8 +2160,7 @@ impl Render for RustyCdRipperView {
                                     .border_color(rgb(border))
                                     .child("CD-Text")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.controller.read_cdtext_from_active_drive();
-                                        cx.notify();
+                                        this.start_background_cdtext(cx);
                                     })),
                             ),
                     )
@@ -1545,10 +2216,27 @@ impl Render for RustyCdRipperView {
                     )))
                     .child(
                         div()
+                            .id("edit-album-dir-template")
+                            .child(format!(
+                                "Dir Tpl: {} [edit]",
+                                self.controller.naming.album_dir_template
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller
+                                    .begin_inline_edit(InlineEditTarget::AlbumDirTemplate);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .id("edit-naming-template")
                             .child(format!(
-                                "Template: {} [edit]",
-                                self.controller.naming.track_file_template
+                                "Track Tpl: {} [edit]",
+                                if is_compilation {
+                                    &self.controller.naming.compilation_track_template
+                                } else {
+                                    &self.controller.naming.track_file_template
+                                }
                             ))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller
@@ -1589,6 +2277,23 @@ impl Render for RustyCdRipperView {
                             .child(format!("Format: {formats_label} (click to switch)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.cycle_lossless_format();
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-portable-mp3")
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(format!(
+                                "Portable MP3: {} (click to cycle)",
+                                self.controller.portable_mp3_target_label()
+                            ))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cycle_portable_mp3_target();
                                 cx.notify();
                             })),
                     )
@@ -1669,13 +2374,28 @@ impl Render for RustyCdRipperView {
                             self.controller.release_candidates.len()
                         ));
                     for (ci, cand) in self.controller.release_candidates.iter().enumerate() {
+                        let diff_label = cand
+                            .max_duration_diff_ms
+                            .map(|ms| format!("Δ{}ms", ms))
+                            .unwrap_or_else(|| "Δ?".into());
+                        let missing_label = if cand.missing_tracks.is_empty() {
+                            "0 missing".into()
+                        } else {
+                            format!("{} missing", cand.missing_tracks.len())
+                        };
                         let label = format!(
-                            "[{}] {} ({}, {}, cat={})",
+                            "[{}] {} | {}, {} | {} | cat={} | bc={} | disc {}/{} | {}, {}",
                             ci + 1,
                             cand.title,
                             cand.country.as_deref().unwrap_or("?"),
                             cand.date.as_deref().unwrap_or("?"),
-                            cand.catalog_number.as_deref().unwrap_or("n/a")
+                            cand.label.as_deref().unwrap_or("n/a"),
+                            cand.catalog_number.as_deref().unwrap_or("n/a"),
+                            cand.barcode.as_deref().unwrap_or("n/a"),
+                            cand.medium_position,
+                            cand.medium_count,
+                            diff_label,
+                            missing_label
                         );
                         picker = picker.child(
                             div()
@@ -1780,10 +2500,52 @@ impl Render for RustyCdRipperView {
                                                 .px_1()
                                                 .border_1()
                                                 .border_color(rgb(border))
-                                                .child("Edit")
+                                                .child("Title")
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.controller.begin_inline_edit(
                                                         InlineEditTarget::TrackTitle(idx),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("track-edit-artist", idx))
+                                                .px_1()
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .child("Artist")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.begin_inline_edit(
+                                                        InlineEditTarget::TrackArtist(idx),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("track-edit-composer", idx))
+                                                .px_1()
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .child("Comp")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.begin_inline_edit(
+                                                        InlineEditTarget::TrackComposer(idx),
+                                                    );
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("track-edit-isrc", idx))
+                                                .px_1()
+                                                .border_1()
+                                                .border_color(rgb(border))
+                                                .child("ISRC")
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.controller.begin_inline_edit(
+                                                        InlineEditTarget::TrackIsrc(idx),
                                                     );
                                                     cx.notify();
                                                 })),

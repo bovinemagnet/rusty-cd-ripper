@@ -113,7 +113,7 @@ fn accuraterip_binary_roundtrip_and_systematic_corruption_shows_local_secure_plu
         .unwrap();
     assert_eq!(out.result, ExtractionResult::SecureLocal);
 
-    let corrupt_ar = compute_accuraterip(out.pcm_bytes.as_ref().unwrap(), true, false).unwrap();
+    let corrupt_ar = compute_accuraterip(&out.read_pcm_bytes().unwrap(), true, false).unwrap();
     let res_mismatch = compare_track_against_pressings(&ar_disc_id, 1, corrupt_ar, true, &parsed);
     assert_eq!(res_mismatch.status, AccurateRipStatus::Mismatch);
 }
@@ -520,7 +520,116 @@ async fn mock_http_musicbrainz_404_fuzzy_fallback_and_503_retry_never_caches_503
     assert_eq!(text_res.candidates.len(), 1);
     let urls = search_fetcher.seen_urls.lock().unwrap();
     assert!(urls[0].contains("barcode%3A07599258542") || urls[0].contains("barcode:07599258542"));
-    assert!(urls[1].contains("Cosmic"));
+    assert!(urls.iter().any(|u| u.contains("Cosmic")));
+}
+
+#[tokio::test]
+async fn online_fresh_absence_cache_skips_network_and_release_mbid_enriches_genre_and_composer() {
+    use rcr_providers::{HttpFetcher, HttpResponse};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration as StdDuration;
+
+    struct LocalMockFetcher {
+        responses: Mutex<VecDeque<Result<HttpResponse, MusicBrainzError>>>,
+        seen_urls: Mutex<Vec<String>>,
+    }
+    impl HttpFetcher for LocalMockFetcher {
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<HttpResponse, MusicBrainzError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.seen_urls.lock().unwrap().push(url.to_string());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(MusicBrainzError::Network("unexpected call".into())));
+            Box::pin(async move { next })
+        }
+    }
+
+    let layout = golden_two_track_layout();
+    let cache = ProviderCache::open_in_memory().unwrap();
+    let disc_id = rcr_core::musicbrainz_disc_id(&layout).unwrap();
+
+    // 1. Seed a fresh 404 absence in cache -> online lookup MUST return empty from cache with 0 HTTP calls!
+    cache
+        .put_absence("musicbrainz", &format!("discid:{disc_id}"), Utc::now())
+        .unwrap();
+    let zero_fetcher = Arc::new(LocalMockFetcher {
+        responses: Mutex::new(VecDeque::new()),
+        seen_urls: Mutex::new(Vec::new()),
+    });
+    let client_zero = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        zero_fetcher.clone(),
+        false,
+        StdDuration::from_millis(1),
+        StdDuration::from_millis(1),
+    );
+    let absent = client_zero
+        .lookup_disc(&layout, Some(&cache))
+        .await
+        .unwrap();
+    assert!(absent.from_cache);
+    assert!(absent.candidates.is_empty());
+    assert!(zero_fetcher.seen_urls.lock().unwrap().is_empty());
+
+    // 2. lookup_release_by_mbid parses genre + composer + tracks cleanly
+    let full_release = r#"{
+        "id": "rel-enriched-1",
+        "title": "Enriched Suite",
+        "date": "2001-03-04",
+        "genres": [{"name": "Classical", "count": 5}],
+        "artist-credit": [{"name": "Ensemble", "joinphrase": "", "artist": {"id": "a1"}}],
+        "media": [{
+            "position": 1,
+            "tracks": [
+                {
+                    "id": "t1", "position": 1, "title": "Movement I", "length": 6000,
+                    "recording": {
+                        "id": "rec1", "isrcs": ["US123"],
+                        "relations": [{"type": "composer", "artist": {"name": "J. S. Bach"}}]
+                    }
+                },
+                {
+                    "id": "t2", "position": 2, "title": "Movement II", "length": 8000,
+                    "recording": {"id": "rec2", "isrcs": []}
+                }
+            ]
+        }]
+    }"#;
+    let rel_fetcher = Arc::new(LocalMockFetcher {
+        responses: Mutex::new(VecDeque::from(vec![Ok(HttpResponse {
+            status: 200,
+            body: full_release.into(),
+            retry_after_secs: None,
+        })])),
+        seen_urls: Mutex::new(Vec::new()),
+    });
+    let client_rel = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        rel_fetcher,
+        false,
+        StdDuration::from_millis(1),
+        StdDuration::from_millis(1),
+    );
+    let cand = client_rel
+        .lookup_release_by_mbid("rel-enriched-1", &layout, Some(&cache))
+        .await
+        .unwrap()
+        .expect("release candidate");
+    assert_eq!(cand.metadata.genre.value, "Classical");
+    assert_eq!(cand.metadata.tracks[0].composer.value, "J. S. Bach");
+    assert_eq!(cand.track_count, 2);
 }
 
 proptest::proptest! {

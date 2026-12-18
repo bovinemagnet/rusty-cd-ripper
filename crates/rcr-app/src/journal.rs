@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
-pub const JOURNAL_SCHEMA_VERSION: i32 = 1;
+pub const JOURNAL_SCHEMA_VERSION: i32 = 2;
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -53,6 +53,16 @@ pub struct TrackRunRecord {
     pub pcm_sha256: Option<String>,
     pub frames: u64,
     pub retries: u32,
+    #[serde(default)]
+    pub min_independent_reads: u32,
+    #[serde(default)]
+    pub peak_sample: Option<u16>,
+    #[serde(default)]
+    pub ar_v1_hex: Option<String>,
+    #[serde(default)]
+    pub ar_v2_hex: Option<String>,
+    #[serde(default)]
+    pub test_and_copy_match: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -61,11 +71,17 @@ pub struct ArtifactIntentRecord {
     pub job_id: String,
     pub track_number: TrackNumber,
     pub codec: String,
+    #[serde(default = "default_root_kind")]
+    pub root_kind: String,
     pub relative_path: String,
     pub expected_file_sha256: String,
     pub expected_pcm_sha256: Option<String>,
     pub byte_length: u64,
     pub committed: bool,
+}
+
+fn default_root_kind() -> String {
+    "archive".into()
 }
 
 /// Versioned single-writer SQLite journal with transactional migration and downgrade protection (ADR-08).
@@ -115,68 +131,86 @@ impl Journal {
             }
 
             let tx = conn.transaction()?;
-            tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS drive_profiles (
-                    profile_key TEXT PRIMARY KEY,
-                    profile_json TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS jobs (
-                    job_id TEXT PRIMARY KEY,
-                    created_utc TEXT NOT NULL,
-                    updated_utc TEXT NOT NULL,
-                    drive_id TEXT NOT NULL,
-                    drive_profile_json TEXT NOT NULL,
-                    toc_fingerprint TEXT NOT NULL,
-                    musicbrainz_disc_id TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    phase TEXT NOT NULL,
-                    archive_dir TEXT NOT NULL,
-                    manifest_path TEXT,
-                    complete INTEGER NOT NULL DEFAULT 0,
-                    complete_lossless_archive INTEGER NOT NULL DEFAULT 0,
-                    pcm_anchor_sha256 TEXT
-                );
-                CREATE TABLE IF NOT EXISTS track_runs (
-                    job_id TEXT NOT NULL,
-                    track_number INTEGER NOT NULL,
-                    cycle INTEGER NOT NULL,
-                    phase TEXT NOT NULL,
-                    result TEXT,
-                    pcm_sha256 TEXT,
-                    frames INTEGER NOT NULL DEFAULT 0,
-                    retries INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (job_id, track_number, cycle),
-                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS evidence_ranges (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL,
-                    track_number INTEGER NOT NULL,
-                    range_json TEXT NOT NULL,
-                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS artifacts (
-                    job_id TEXT NOT NULL,
-                    track_number INTEGER NOT NULL,
-                    codec TEXT NOT NULL,
-                    relative_path TEXT NOT NULL,
-                    expected_file_sha256 TEXT NOT NULL,
-                    expected_pcm_sha256 TEXT,
-                    byte_length INTEGER NOT NULL,
-                    committed INTEGER NOT NULL DEFAULT 0,
-                    PRIMARY KEY (job_id, track_number, codec),
-                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
-                );
-                CREATE TABLE IF NOT EXISTS events (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    job_id TEXT NOT NULL,
-                    seq INTEGER NOT NULL,
-                    event_json TEXT NOT NULL,
-                    FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
-                );
-                PRAGMA user_version = 1;",
-            )?;
+            if version == 0 {
+                tx.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS drive_profiles (
+                        profile_key TEXT PRIMARY KEY,
+                        profile_json TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL
+                    );
+                    CREATE TABLE IF NOT EXISTS jobs (
+                        job_id TEXT PRIMARY KEY,
+                        created_utc TEXT NOT NULL,
+                        updated_utc TEXT NOT NULL,
+                        drive_id TEXT NOT NULL,
+                        drive_profile_json TEXT NOT NULL,
+                        toc_fingerprint TEXT NOT NULL,
+                        musicbrainz_disc_id TEXT NOT NULL,
+                        mode TEXT NOT NULL,
+                        phase TEXT NOT NULL,
+                        archive_dir TEXT NOT NULL,
+                        manifest_path TEXT,
+                        complete INTEGER NOT NULL DEFAULT 0,
+                        complete_lossless_archive INTEGER NOT NULL DEFAULT 0,
+                        pcm_anchor_sha256 TEXT
+                    );
+                    CREATE TABLE IF NOT EXISTS track_runs (
+                        job_id TEXT NOT NULL,
+                        track_number INTEGER NOT NULL,
+                        cycle INTEGER NOT NULL,
+                        phase TEXT NOT NULL,
+                        result TEXT,
+                        pcm_sha256 TEXT,
+                        frames INTEGER NOT NULL DEFAULT 0,
+                        retries INTEGER NOT NULL DEFAULT 0,
+                        min_independent_reads INTEGER NOT NULL DEFAULT 0,
+                        peak_sample INTEGER,
+                        ar_v1_hex TEXT,
+                        ar_v2_hex TEXT,
+                        test_and_copy_match INTEGER,
+                        PRIMARY KEY (job_id, track_number, cycle),
+                        FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                    );
+                    CREATE TABLE IF NOT EXISTS evidence_ranges (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL,
+                        track_number INTEGER NOT NULL,
+                        range_json TEXT NOT NULL,
+                        FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                    );
+                    CREATE TABLE IF NOT EXISTS artifacts (
+                        job_id TEXT NOT NULL,
+                        track_number INTEGER NOT NULL,
+                        codec TEXT NOT NULL,
+                        root_kind TEXT NOT NULL DEFAULT 'archive',
+                        relative_path TEXT NOT NULL,
+                        expected_file_sha256 TEXT NOT NULL,
+                        expected_pcm_sha256 TEXT,
+                        byte_length INTEGER NOT NULL,
+                        committed INTEGER NOT NULL DEFAULT 0,
+                        PRIMARY KEY (job_id, track_number, codec),
+                        FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                    );
+                    CREATE TABLE IF NOT EXISTS events (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        job_id TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        event_json TEXT NOT NULL,
+                        FOREIGN KEY (job_id) REFERENCES jobs(job_id) ON DELETE CASCADE
+                    );
+                    PRAGMA user_version = 2;",
+                )?;
+            } else if version == 1 {
+                tx.execute_batch(
+                    "ALTER TABLE track_runs ADD COLUMN min_independent_reads INTEGER NOT NULL DEFAULT 0;
+                     ALTER TABLE track_runs ADD COLUMN peak_sample INTEGER;
+                     ALTER TABLE track_runs ADD COLUMN ar_v1_hex TEXT;
+                     ALTER TABLE track_runs ADD COLUMN ar_v2_hex TEXT;
+                     ALTER TABLE track_runs ADD COLUMN test_and_copy_match INTEGER;
+                     ALTER TABLE artifacts ADD COLUMN root_kind TEXT NOT NULL DEFAULT 'archive';
+                     PRAGMA user_version = 2;",
+                )?;
+            }
             tx.commit()?;
         }
 
@@ -371,10 +405,12 @@ impl Journal {
 
     pub fn upsert_track_run(&self, run: &TrackRunRecord) -> Result<(), JournalError> {
         let result_s = run.result.map(|r| serde_json::to_string(&r)).transpose()?;
+        let tc_int = run.test_and_copy_match.map(|b| if b { 1i64 } else { 0i64 });
         self.conn.execute(
             "INSERT OR REPLACE INTO track_runs
-                (job_id, track_number, cycle, phase, result, pcm_sha256, frames, retries)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (job_id, track_number, cycle, phase, result, pcm_sha256, frames, retries,
+                 min_independent_reads, peak_sample, ar_v1_hex, ar_v2_hex, test_and_copy_match)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
             params![
                 run.job_id,
                 run.track_number.get() as i64,
@@ -384,6 +420,11 @@ impl Journal {
                 run.pcm_sha256,
                 run.frames as i64,
                 run.retries as i64,
+                run.min_independent_reads as i64,
+                run.peak_sample.map(|p| p as i64),
+                run.ar_v1_hex,
+                run.ar_v2_hex,
+                tc_int,
             ],
         )?;
         Ok(())
@@ -391,7 +432,8 @@ impl Journal {
 
     pub fn get_track_runs(&self, job_id: &str) -> Result<Vec<TrackRunRecord>, JournalError> {
         let mut stmt = self.conn.prepare(
-            "SELECT track_number, cycle, phase, result, pcm_sha256, frames, retries
+            "SELECT track_number, cycle, phase, result, pcm_sha256, frames, retries,
+                    min_independent_reads, peak_sample, ar_v1_hex, ar_v2_hex, test_and_copy_match
              FROM track_runs WHERE job_id = ?1 ORDER BY track_number ASC, cycle ASC",
         )?;
         let rows = stmt
@@ -404,12 +446,19 @@ impl Journal {
                     r.get::<_, Option<String>>(4)?,
                     r.get::<_, i64>(5)?,
                     r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<i64>>(8)?,
+                    r.get::<_, Option<String>>(9)?,
+                    r.get::<_, Option<String>>(10)?,
+                    r.get::<_, Option<i64>>(11)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut out = Vec::with_capacity(rows.len());
-        for (tn, cyc, phase_s, res_s, sha, frames, retries) in rows {
+        for (tn, cyc, phase_s, res_s, sha, frames, retries, min_indep, peak, ar_v1, ar_v2, tc) in
+            rows
+        {
             out.push(TrackRunRecord {
                 job_id: job_id.to_string(),
                 track_number: TrackNumber::new(tn as u8).unwrap(),
@@ -419,6 +468,11 @@ impl Journal {
                 pcm_sha256: sha,
                 frames: frames as u64,
                 retries: retries as u32,
+                min_independent_reads: min_indep as u32,
+                peak_sample: peak.map(|p| p as u16),
+                ar_v1_hex: ar_v1,
+                ar_v2_hex: ar_v2,
+                test_and_copy_match: tc.map(|v| v != 0),
             });
         }
         Ok(out)
@@ -430,6 +484,10 @@ impl Journal {
         track_number: TrackNumber,
         ranges: &[ProblemRange],
     ) -> Result<(), JournalError> {
+        self.conn.execute(
+            "DELETE FROM evidence_ranges WHERE job_id = ?1 AND track_number = ?2",
+            params![job_id, track_number.get() as i64],
+        )?;
         for r in ranges {
             let json = serde_json::to_string(r)?;
             self.conn.execute(
@@ -440,15 +498,37 @@ impl Journal {
         Ok(())
     }
 
+    pub fn get_evidence_ranges(
+        &self,
+        job_id: &str,
+        track_number: TrackNumber,
+    ) -> Result<Vec<ProblemRange>, JournalError> {
+        let mut stmt = self.conn.prepare(
+            "SELECT range_json FROM evidence_ranges
+             WHERE job_id = ?1 AND track_number = ?2 ORDER BY id ASC",
+        )?;
+        let raw_list = stmt
+            .query_map(params![job_id, track_number.get() as i64], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut out = Vec::with_capacity(raw_list.len());
+        for s in raw_list {
+            out.push(serde_json::from_str(&s)?);
+        }
+        Ok(out)
+    }
+
     pub fn record_artifact_intent(&self, art: &ArtifactIntentRecord) -> Result<(), JournalError> {
         self.conn.execute(
             "INSERT OR REPLACE INTO artifacts
-                (job_id, track_number, codec, relative_path, expected_file_sha256, expected_pcm_sha256, byte_length, committed)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                (job_id, track_number, codec, root_kind, relative_path, expected_file_sha256, expected_pcm_sha256, byte_length, committed)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 art.job_id,
                 art.track_number.get() as i64,
                 art.codec,
+                art.root_kind,
                 art.relative_path,
                 art.expected_file_sha256,
                 art.expected_pcm_sha256,
@@ -475,7 +555,7 @@ impl Journal {
 
     pub fn get_artifacts(&self, job_id: &str) -> Result<Vec<ArtifactIntentRecord>, JournalError> {
         let mut stmt = self.conn.prepare(
-            "SELECT track_number, codec, relative_path, expected_file_sha256, expected_pcm_sha256, byte_length, committed
+            "SELECT track_number, codec, root_kind, relative_path, expected_file_sha256, expected_pcm_sha256, byte_length, committed
              FROM artifacts WHERE job_id = ?1 ORDER BY track_number ASC",
         )?;
         let rows = stmt
@@ -485,19 +565,21 @@ impl Journal {
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, i64>(5)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, Option<String>>(5)?,
                     r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows
             .into_iter()
             .map(
-                |(tn, codec, rel, fsha, psha, len, comm)| ArtifactIntentRecord {
+                |(tn, codec, root_kind, rel, fsha, psha, len, comm)| ArtifactIntentRecord {
                     job_id: job_id.to_string(),
                     track_number: TrackNumber::new(tn as u8).unwrap(),
                     codec,
+                    root_kind,
                     relative_path: rel,
                     expected_file_sha256: fsha,
                     expected_pcm_sha256: psha,

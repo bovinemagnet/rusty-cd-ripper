@@ -35,15 +35,23 @@ pub enum InlineEditTarget {
     AlbumTitle,
     AlbumArtist,
     ReleaseDate,
+    OriginalDate,
     Genre,
+    DiscNumber,
+    DiscTotal,
+    EditionSuffix,
     TrackTitle(usize),
     TrackArtist(usize),
+    TrackComposer(usize),
+    TrackIsrc(usize),
     ArchiveRoot,
     PortableRoot,
     ManualOffset,
     SearchQuery,
     LocalCoverPath,
     NamingTemplate,
+    AlbumDirTemplate,
+    CompilationTrackTemplate,
 }
 
 /// Separate count-by-result breakdown for the Review screen (PRD §3 & §5).
@@ -165,14 +173,17 @@ pub struct DesktopController {
     pub last_probe_notes: Vec<String>,
     pub mode: ExtractionMode,
     pub targets: Vec<AudioCodec>,
+    pub portable_mp3_preset: rcr_audio::Mp3Preset,
     pub naming: NamingTemplate,
 
     pub metadata: Option<AlbumMetadata>,
+    pub baseline_metadata: Option<AlbumMetadata>,
     pub undo_stack: Vec<AlbumMetadata>,
     pub release_candidates: Vec<ReleaseCandidate>,
     pub pending_discard_confirmation: bool,
     pub active_edit: Option<(InlineEditTarget, String)>,
     pub pending_search_query: Option<String>,
+    pub resume_job_id: Option<String>,
 
     pub track_rows: Vec<TrackRowState>,
     pub focused_row: usize,
@@ -226,13 +237,16 @@ impl DesktopController {
             last_probe_notes: Vec::new(),
             mode: ExtractionMode::Secure,
             targets: vec![AudioCodec::Flac],
+            portable_mp3_preset: rcr_audio::Mp3Preset::V0,
             naming: NamingTemplate::default(),
             metadata: None,
+            baseline_metadata: None,
             undo_stack: Vec::new(),
             release_candidates: Vec::new(),
             pending_discard_confirmation: false,
             active_edit: None,
             pending_search_query: None,
+            resume_job_id: None,
             track_rows: Vec::new(),
             focused_row: 0,
             is_ripping: false,
@@ -305,11 +319,21 @@ impl DesktopController {
                     _ => ExtractionMode::Secure,
                 };
             }
+            if let Some(ack) = v
+                .get("networkDisclosureAcknowledged")
+                .and_then(|x| x.as_bool())
+            {
+                self.network_disclosure_acknowledged = ack;
+            }
+        }
+        // PRD §3 First Run: show First Run & Setup on initial launch until acknowledged!
+        if self.settings_path.is_some() && !self.network_disclosure_acknowledged {
+            self.screen = AppScreen::FirstRun;
         }
         self
     }
 
-    /// Save current non-secret desktop preferences to `settings_path` (archive/portable roots, theme, scale, mode, offline).
+    /// Save current non-secret desktop preferences to `settings_path` (archive/portable roots, theme, scale, mode, offline, disclosure).
     pub fn save_settings(&self) {
         let Some(ref p) = self.settings_path else {
             return;
@@ -329,10 +353,124 @@ impl DesktopController {
             "uiScalePct": self.ui_scale_pct,
             "offlineMode": self.offline_mode,
             "mode": mode_str,
+            "networkDisclosureAcknowledged": self.network_disclosure_acknowledged,
         });
         if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
             let _ = std::fs::write(p, bytes);
         }
+    }
+
+    pub fn drive_locks(&self) -> rcr_app::DriveLockRegistry {
+        self.service.locks().clone()
+    }
+
+    pub fn acknowledge_first_run(&mut self, enable_online: bool) {
+        self.network_disclosure_acknowledged = true;
+        self.offline_mode = !enable_online;
+        self.screen = AppScreen::Workspace;
+        self.save_settings();
+        self.status_banner = if self.offline_mode {
+            "First run complete — offline mode active (zero network calls)".into()
+        } else {
+            "First run complete — online MusicBrainz & Cover Art Archive enabled".into()
+        };
+    }
+
+    pub fn apply_refreshed_drives(&mut self, system_drives: Vec<DiscoveredDrive>) {
+        self.discovered_system_drives = system_drives;
+        let mut drives: Vec<String> = self
+            .discovered_system_drives
+            .iter()
+            .map(|d| d.id.clone())
+            .collect();
+        drives.push("sim:golden".into());
+        self.available_drives = drives;
+        if !self.available_drives.contains(&self.active_drive_id) {
+            self.active_drive_id = self
+                .available_drives
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "sim:golden".into());
+        }
+    }
+
+    pub fn apply_loaded_snapshot(
+        &mut self,
+        drive_id: String,
+        mut profile: DriveProfile,
+        snap: DiscSnapshot,
+    ) -> Result<(), AppError> {
+        if let Ok(Some(saved)) = self
+            .service
+            .journal()
+            .get_drive_profile(&profile.key.canonical_id())
+        {
+            profile = saved;
+        }
+        let mb_id = musicbrainz_disc_id(&snap.layout)?;
+        let nums: Vec<TrackNumber> = snap.layout.audio_tracks.iter().map(|t| t.number).collect();
+        let meta = AlbumMetadata::fallback(&mb_id, &nums);
+
+        self.active_drive_id = drive_id;
+        self.active_profile = Some(profile.clone());
+        self.track_rows = snap
+            .layout
+            .audio_tracks
+            .iter()
+            .map(|t| {
+                let tm = meta.tracks.iter().find(|m| m.number == t.number);
+                TrackRowState {
+                    number: t.number,
+                    selected: true,
+                    artist: tm.map(|m| m.artist.value.clone()).unwrap_or_default(),
+                    title: tm.map(|m| m.title.value.clone()).unwrap_or_default(),
+                    duration_label: format_track_time(t.frames),
+                    progress_pct: 0,
+                    attempts: 0,
+                    expanded: false,
+                    extraction_badge: "Pending".into(),
+                    reference_badge: "Not checked".into(),
+                    file_check_badge: "Pending".into(),
+                    recovered_ranges: Vec::new(),
+                    unresolved_ranges: Vec::new(),
+                    track_start_lba: t.start_lba.0,
+                }
+            })
+            .collect();
+        self.active_snapshot = Some(snap);
+        self.baseline_metadata = Some(meta.clone());
+        self.metadata = Some(meta);
+        self.undo_stack.clear();
+        self.release_candidates.clear();
+        self.pending_discard_confirmation = false;
+        self.status_banner = if profile.qualified_for_secure() {
+            format!(
+                "Loaded {} {} — qualified for local secure extraction",
+                profile.key.vendor, profile.key.model
+            )
+        } else {
+            format!(
+                "Loaded {} {} — UNQUALIFIED drive (secure claims downgraded until calibrated)",
+                profile.key.vendor, profile.key.model
+            )
+        };
+        Ok(())
+    }
+
+    pub fn apply_probe_report(&mut self, report: rcr_drive::DriveProbeReport) {
+        self.last_probe_notes = report.limitations;
+        let _ = self
+            .service
+            .journal()
+            .upsert_drive_profile(&report.updated_profile);
+        self.active_profile = Some(report.updated_profile);
+        self.status_banner = format!(
+            "Read-only probe complete for {} (TOC={}, RawAudio={}, SecureQualified={})",
+            report.drive_id,
+            report.toc_readable,
+            report.raw_audio_readable,
+            report.qualified_for_secure
+        );
     }
 
     /// Apply decoded CD-Text metadata while preserving all locked manual edits (FR-11, PRD §8 #4).
@@ -562,6 +700,9 @@ impl DesktopController {
                 if matches!(e, AppError::Drive(rcr_core::DriveError::NoMedia)) {
                     self.active_snapshot = None;
                     self.track_rows.clear();
+                    self.metadata = None;
+                    self.baseline_metadata = None;
+                    self.release_candidates.clear();
                 }
                 Err(e)
             }
@@ -605,11 +746,61 @@ impl DesktopController {
         }
         let has_flac = self.targets.contains(&AudioCodec::Flac);
         let has_wav = self.targets.contains(&AudioCodec::Wav);
-        self.targets = match (has_flac, has_wav) {
+        let mp3_opt = self
+            .targets
+            .iter()
+            .copied()
+            .find(|c| matches!(c, AudioCodec::Mp3(_)));
+        let mut next = match (has_flac, has_wav) {
             (true, false) => vec![AudioCodec::Wav],
             (false, true) => vec![AudioCodec::Flac, AudioCodec::Wav],
             _ => vec![AudioCodec::Flac],
         };
+        if let Some(m) = mp3_opt {
+            next.push(m);
+        }
+        self.targets = next;
+    }
+
+    /// Cycle optional simultaneous portable MP3 derivative target (Off -> V0 -> V2 -> 320 -> Off, FR-09).
+    pub fn cycle_portable_mp3_target(&mut self) {
+        if self.is_ripping {
+            return;
+        }
+        let cur = self.targets.iter().find_map(|c| match c {
+            AudioCodec::Mp3(p) => Some(*p),
+            _ => None,
+        });
+        self.targets.retain(|c| !matches!(c, AudioCodec::Mp3(_)));
+        let next = match cur {
+            None => Some(rcr_audio::Mp3Preset::V0),
+            Some(rcr_audio::Mp3Preset::V0) => Some(rcr_audio::Mp3Preset::V2),
+            Some(rcr_audio::Mp3Preset::V2) => Some(rcr_audio::Mp3Preset::Cbr320),
+            Some(rcr_audio::Mp3Preset::Cbr320) => None,
+        };
+        if let Some(p) = next {
+            self.portable_mp3_preset = p;
+            self.targets.push(AudioCodec::Mp3(p));
+        }
+    }
+
+    /// Cycle portable MP3 preset for offline re-encode on the Review screen (V0 -> V2 -> 320, FR-09).
+    pub fn cycle_review_mp3_preset(&mut self) {
+        self.portable_mp3_preset = match self.portable_mp3_preset {
+            rcr_audio::Mp3Preset::V0 => rcr_audio::Mp3Preset::V2,
+            rcr_audio::Mp3Preset::V2 => rcr_audio::Mp3Preset::Cbr320,
+            rcr_audio::Mp3Preset::Cbr320 => rcr_audio::Mp3Preset::V0,
+        };
+    }
+
+    pub fn portable_mp3_target_label(&self) -> String {
+        match self.targets.iter().find_map(|c| match c {
+            AudioCodec::Mp3(p) => Some(*p),
+            _ => None,
+        }) {
+            Some(p) => format!("MP3 {}", p.label()),
+            None => "Off".into(),
+        }
     }
 
     pub fn move_focus_up(&mut self) {
@@ -661,8 +852,32 @@ impl DesktopController {
         for row in &mut self.track_rows {
             row.selected = affected.contains(&row.number);
         }
+        // FR-16: Attach prior job_id so Retry resumes the existing session instead of colliding on disk!
+        if let Some(ref out) = self.last_outcome {
+            self.resume_job_id = Some(out.job_id.clone());
+        }
         self.screen = AppScreen::Workspace;
-        self.status_banner = format!("Selected {} affected track(s) for retry", affected.len());
+        self.status_banner = format!(
+            "Selected {} affected track(s) to resume session {}",
+            affected.len(),
+            self.resume_job_id
+                .as_deref()
+                .map(|id| &id[..id.len().min(8)])
+                .unwrap_or("new")
+        );
+    }
+
+    /// Arm resuming a prior session from the History screen (FR-16).
+    pub fn prepare_resume_history_job(&mut self, job_id: &str) {
+        self.resume_job_id = Some(job_id.to_string());
+        for row in &mut self.track_rows {
+            row.selected = true;
+        }
+        self.screen = AppScreen::Workspace;
+        self.status_banner = format!(
+            "Armed resume for job {} — press Rip to skip verified tracks and finish remaining tracks",
+            &job_id[..job_id.len().min(8)]
+        );
     }
 
     pub fn clear_history_keep_audio(&mut self) -> Result<(), AppError> {
@@ -684,7 +899,13 @@ impl DesktopController {
         req.mode = self.mode;
         req.targets = self.targets.clone();
         req.portable_root = self.portable_root.clone();
-        req.selected_tracks = Some(selected);
+        req.selected_tracks = if self.resume_job_id.is_some() {
+            // When resuming a session, pass full track list so completed tracks reconcile cleanly without dropping them from CUE/manifest!
+            Some(self.track_rows.iter().map(|r| r.number).collect())
+        } else {
+            Some(selected)
+        };
+        req.resume_job_id = self.resume_job_id.clone();
         req.metadata = self.metadata.clone();
         req.naming = self.naming.clone();
         req.offline = self.offline_mode;
@@ -895,10 +1116,30 @@ impl DesktopController {
                 .as_ref()
                 .map(|m| m.release_date.value.clone())
                 .unwrap_or_default(),
+            InlineEditTarget::OriginalDate => self
+                .metadata
+                .as_ref()
+                .map(|m| m.original_date.value.clone())
+                .unwrap_or_default(),
             InlineEditTarget::Genre => self
                 .metadata
                 .as_ref()
                 .map(|m| m.genre.value.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::DiscNumber => self
+                .metadata
+                .as_ref()
+                .map(|m| m.disc_number.to_string())
+                .unwrap_or_else(|| "1".into()),
+            InlineEditTarget::DiscTotal => self
+                .metadata
+                .as_ref()
+                .map(|m| m.disc_total.to_string())
+                .unwrap_or_else(|| "1".into()),
+            InlineEditTarget::EditionSuffix => self
+                .metadata
+                .as_ref()
+                .and_then(|m| m.edition_suffix.clone())
                 .unwrap_or_default(),
             InlineEditTarget::TrackTitle(idx) => self
                 .track_rows
@@ -909,6 +1150,30 @@ impl DesktopController {
                 .track_rows
                 .get(idx)
                 .map(|r| r.artist.clone())
+                .unwrap_or_default(),
+            InlineEditTarget::TrackComposer(idx) => self
+                .track_rows
+                .get(idx)
+                .and_then(|r| {
+                    self.metadata
+                        .as_ref()?
+                        .tracks
+                        .iter()
+                        .find(|t| t.number == r.number)
+                        .map(|t| t.composer.value.clone())
+                })
+                .unwrap_or_default(),
+            InlineEditTarget::TrackIsrc(idx) => self
+                .track_rows
+                .get(idx)
+                .and_then(|r| {
+                    self.metadata
+                        .as_ref()?
+                        .tracks
+                        .iter()
+                        .find(|t| t.number == r.number)
+                        .map(|t| t.isrc.value.clone())
+                })
                 .unwrap_or_default(),
             InlineEditTarget::ArchiveRoot => self.archive_root.display().to_string(),
             InlineEditTarget::PortableRoot => self
@@ -923,7 +1188,17 @@ impl DesktopController {
                 .unwrap_or_else(|| "0".into()),
             InlineEditTarget::SearchQuery => String::new(),
             InlineEditTarget::LocalCoverPath => String::new(),
-            InlineEditTarget::NamingTemplate => self.naming.track_file_template.clone(),
+            InlineEditTarget::NamingTemplate => {
+                if self.metadata.as_ref().is_some_and(|m| m.is_compilation) {
+                    self.naming.compilation_track_template.clone()
+                } else {
+                    self.naming.track_file_template.clone()
+                }
+            }
+            InlineEditTarget::AlbumDirTemplate => self.naming.album_dir_template.clone(),
+            InlineEditTarget::CompilationTrackTemplate => {
+                self.naming.compilation_track_template.clone()
+            }
         };
         self.active_edit = Some((target, initial));
     }
@@ -962,10 +1237,48 @@ impl DesktopController {
                     meta.release_date.set_manual(value);
                 }
             }
+            InlineEditTarget::OriginalDate => {
+                if let Some(ref mut meta) = self.metadata {
+                    self.undo_stack.push(meta.clone());
+                    meta.original_date.set_manual(value);
+                }
+            }
             InlineEditTarget::Genre => {
                 if let Some(ref mut meta) = self.metadata {
                     self.undo_stack.push(meta.clone());
                     meta.genre.set_manual(value);
+                }
+            }
+            InlineEditTarget::DiscNumber => {
+                if let Ok(n) = value.trim().parse::<u16>()
+                    && n >= 1
+                    && let Some(ref mut meta) = self.metadata
+                {
+                    self.undo_stack.push(meta.clone());
+                    meta.disc_number = n;
+                    if meta.disc_total < n {
+                        meta.disc_total = n;
+                    }
+                }
+            }
+            InlineEditTarget::DiscTotal => {
+                if let Ok(n) = value.trim().parse::<u16>()
+                    && n >= 1
+                    && let Some(ref mut meta) = self.metadata
+                {
+                    self.undo_stack.push(meta.clone());
+                    meta.disc_total = n.max(meta.disc_number);
+                }
+            }
+            InlineEditTarget::EditionSuffix => {
+                if let Some(ref mut meta) = self.metadata {
+                    self.undo_stack.push(meta.clone());
+                    let trimmed = value.trim();
+                    meta.edition_suffix = if trimmed.is_empty() {
+                        None
+                    } else {
+                        Some(trimmed.to_string())
+                    };
                 }
             }
             InlineEditTarget::TrackTitle(idx) => {
@@ -983,6 +1296,26 @@ impl DesktopController {
                     }
                     if let Some(row) = self.track_rows.get_mut(idx) {
                         row.artist = value;
+                    }
+                }
+            }
+            InlineEditTarget::TrackComposer(idx) => {
+                if let Some(tn) = self.track_rows.get(idx).map(|r| r.number)
+                    && let Some(ref mut meta) = self.metadata
+                {
+                    self.undo_stack.push(meta.clone());
+                    if let Some(t) = meta.tracks.iter_mut().find(|t| t.number == tn) {
+                        t.composer.set_manual(value);
+                    }
+                }
+            }
+            InlineEditTarget::TrackIsrc(idx) => {
+                if let Some(tn) = self.track_rows.get(idx).map(|r| r.number)
+                    && let Some(ref mut meta) = self.metadata
+                {
+                    self.undo_stack.push(meta.clone());
+                    if let Some(t) = meta.tracks.iter_mut().find(|t| t.number == tn) {
+                        t.isrc.set_manual(value);
                     }
                 }
             }
@@ -1037,8 +1370,26 @@ impl DesktopController {
             InlineEditTarget::NamingTemplate => {
                 let trimmed = value.trim();
                 if !trimmed.is_empty() {
-                    self.naming.track_file_template = trimmed.to_string();
+                    if self.metadata.as_ref().is_some_and(|m| m.is_compilation) {
+                        self.naming.compilation_track_template = trimmed.to_string();
+                    } else {
+                        self.naming.track_file_template = trimmed.to_string();
+                    }
                     self.status_banner = format!("Updated track naming template: {trimmed}");
+                }
+            }
+            InlineEditTarget::AlbumDirTemplate => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.naming.album_dir_template = trimmed.to_string();
+                    self.status_banner = format!("Updated album directory template: {trimmed}");
+                }
+            }
+            InlineEditTarget::CompilationTrackTemplate => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    self.naming.compilation_track_template = trimmed.to_string();
+                    self.status_banner = format!("Updated compilation track template: {trimmed}");
                 }
             }
         }
@@ -1090,6 +1441,7 @@ impl DesktopController {
     pub fn finish_background_extraction(&mut self, outcome: RipOutcome) {
         self.is_ripping = false;
         self.is_paused = false;
+        self.resume_job_id = None;
         self.control.cancel.store(false, Ordering::SeqCst);
         self.control.pause.store(false, Ordering::SeqCst);
         self.apply_manifest_to_rows(&outcome.manifest);
@@ -1106,60 +1458,9 @@ impl DesktopController {
     }
 
     pub fn load_drive(&mut self, drive: &mut dyn Drive) -> Result<(), AppError> {
-        let mut profile = drive.profile();
-        if let Ok(Some(saved)) = self
-            .service
-            .journal()
-            .get_drive_profile(&profile.key.canonical_id())
-        {
-            profile = saved;
-        }
+        let profile = drive.profile();
         let snap = drive.inspect()?;
-        let mb_id = musicbrainz_disc_id(&snap.layout)?;
-        let nums: Vec<TrackNumber> = snap.layout.audio_tracks.iter().map(|t| t.number).collect();
-        let meta = AlbumMetadata::fallback(&mb_id, &nums);
-
-        self.active_drive_id = drive.id().to_string();
-        self.active_profile = Some(profile.clone());
-        self.track_rows = snap
-            .layout
-            .audio_tracks
-            .iter()
-            .map(|t| {
-                let tm = meta.tracks.iter().find(|m| m.number == t.number);
-                TrackRowState {
-                    number: t.number,
-                    selected: true,
-                    artist: tm.map(|m| m.artist.value.clone()).unwrap_or_default(),
-                    title: tm.map(|m| m.title.value.clone()).unwrap_or_default(),
-                    duration_label: format_track_time(t.frames),
-                    progress_pct: 0,
-                    attempts: 0,
-                    expanded: false,
-                    extraction_badge: "Pending".into(),
-                    reference_badge: "Not checked".into(),
-                    file_check_badge: "Pending".into(),
-                    recovered_ranges: Vec::new(),
-                    unresolved_ranges: Vec::new(),
-                    track_start_lba: t.start_lba.0,
-                }
-            })
-            .collect();
-        self.active_snapshot = Some(snap);
-        self.metadata = Some(meta);
-        self.undo_stack.clear();
-        self.status_banner = if profile.qualified_for_secure() {
-            format!(
-                "Loaded {} {} — qualified for local secure extraction",
-                profile.key.vendor, profile.key.model
-            )
-        } else {
-            format!(
-                "Loaded {} {} — UNQUALIFIED drive (secure claims downgraded until calibrated)",
-                profile.key.vendor, profile.key.model
-            )
-        };
-        Ok(())
+        self.apply_loaded_snapshot(drive.id().to_string(), profile, snap)
     }
 
     pub fn toggle_theme(&mut self) {
@@ -1235,7 +1536,7 @@ impl DesktopController {
         }
     }
 
-    /// Guard discarding unsaved manual edits with explicit confirmation (PRD §3).
+    /// Guard discarding unsaved manual edits with explicit confirmation and ACTUALLY restore baseline metadata (PRD §3).
     pub fn request_discard_edits(&mut self, confirmed: bool) -> bool {
         let has_edits = self
             .metadata
@@ -1247,6 +1548,16 @@ impl DesktopController {
         }
         self.pending_discard_confirmation = false;
         self.undo_stack.clear();
+        if let Some(ref baseline) = self.baseline_metadata {
+            self.metadata = Some(baseline.clone());
+            for row in &mut self.track_rows {
+                if let Some(t) = baseline.tracks.iter().find(|t| t.number == row.number) {
+                    row.title = t.title.value.clone();
+                    row.artist = t.artist.value.clone();
+                }
+            }
+            self.status_banner = "Manual metadata edits discarded and restored to baseline".into();
+        }
         true
     }
 

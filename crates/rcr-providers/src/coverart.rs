@@ -79,7 +79,7 @@ impl CoverArtClient {
             return Err(CoverArtError::InsecureScheme(url));
         }
 
-        let resp = self
+        let mut resp = self
             .http
             .get(parsed)
             .send()
@@ -98,10 +98,22 @@ impl CoverArtClient {
             return Err(CoverArtError::TooLarge);
         }
 
-        let bytes = resp
-            .bytes()
+        // Stream chunks incrementally so chunked responses without Content-Length never exceed 10 MiB in RAM (ADR-06)!
+        let mut bytes = Vec::with_capacity(
+            resp.content_length()
+                .map(|l| (l as usize).min(MAX_COVER_BYTES))
+                .unwrap_or(64 * 1024),
+        );
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| CoverArtError::Network(e.to_string()))?;
+            .map_err(|e| CoverArtError::Network(e.to_string()))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_COVER_BYTES {
+                return Err(CoverArtError::TooLarge);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         validate_cover_art_bytes(&bytes, format!("coverartarchive:{release_mbid}"))
     }
 }

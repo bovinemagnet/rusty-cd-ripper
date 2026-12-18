@@ -35,7 +35,7 @@
       ]
     },
     "audioLeadOutLba": 900,
-    "musicBrainzDiscId": "synthetic",
+    "musicBrainzDiscId": "oXRZB5__MJyijY6DAP2L.AJ9aXw-",
     "accurateRipDiscId": null,
     "releaseMbid": null,
     "mediumPosition": null,
@@ -61,6 +61,7 @@
       "endLbaExclusive": 450,
       "frames": 264600,
       "pcmSha256": "c189a8728a078ad668885460b82986cd7d631e3e7a76334e1fe4302d6bbca09a",
+      "peakSample": 14198,
       "extraction": {
         "mode": "secure",
         "result": "secure_local",
@@ -76,7 +77,49 @@
         "v2": null,
         "confidence": null
       },
-      "artifacts": []
+      "artifacts": [
+        {
+          "relativePath": "01 - Track 01.flac",
+          "codec": "flac",
+          "byteLength": 524288,
+          "fileSha256": "1111111111111111111111111111111111111111111111111111111111111111",
+          "decodedPcmSha256": "c189a8728a078ad668885460b82986cd7d631e3e7a76334e1fe4302d6bbca09a",
+          "validationOutcome": "file_checked"
+        }
+      ]
+    },
+    {
+      "number": 2,
+      "startLba": 450,
+      "endLbaExclusive": 900,
+      "frames": 264600,
+      "pcmSha256": "43fdd78252fa2b926c9d99125ed1b65e3b55c310bddfd3471f45181a6e5aed28",
+      "peakSample": 14198,
+      "extraction": {
+        "mode": "secure",
+        "result": "secure_local",
+        "minIndependentReads": 2,
+        "retries": 0,
+        "unresolved": [],
+        "recovered": []
+      },
+      "accurateRip": {
+        "status": "not_checked",
+        "reason": "disabled",
+        "v1": null,
+        "v2": null,
+        "confidence": null
+      },
+      "artifacts": [
+        {
+          "relativePath": "02 - Track 02.flac",
+          "codec": "flac",
+          "byteLength": 524288,
+          "fileSha256": "2222222222222222222222222222222222222222222222222222222222222222",
+          "decodedPcmSha256": "43fdd78252fa2b926c9d99125ed1b65e3b55c310bddfd3471f45181a6e5aed28",
+          "validationOutcome": "file_checked"
+        }
+      ]
     }
   ],
   "warnings": []

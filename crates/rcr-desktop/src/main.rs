@@ -23,12 +23,15 @@ fn main() {
             .with_journal_path(journal_path)
             .with_cache_path(cache_path)
             .with_settings_path(settings_path);
-        // Load first detected physical optical drive if present, otherwise built-in simulator.
+        // Load first detected physical optical drive if present; keep physical drive selected even on
+        // empty tray/permission error so we never silently mask hardware with sim:golden (FR-01)!
         if let Some(first_drive) = controller.available_drives.first().cloned() {
             controller.active_drive_id = first_drive;
         }
-        if controller.load_active_drive().is_err() {
+        if controller.discovered_system_drives.is_empty() {
             controller.load_default_simulator();
+        } else {
+            let _ = controller.load_active_drive();
         }
 
         cx.open_window(

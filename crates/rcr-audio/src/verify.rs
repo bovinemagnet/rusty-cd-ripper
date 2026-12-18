@@ -1,4 +1,4 @@
-use crate::encoder::hash_file_sha256;
+use crate::encoder::{TrackTags, hash_file_sha256};
 use crate::spool::AudioError;
 use rcr_core::{CHANNELS, FileRecheckStatus, SAMPLE_RATE_HZ, StreamingSha256};
 use std::fs::File;
@@ -184,7 +184,7 @@ pub fn verify_mp3_derivative(
     expected_source_frames: u64,
 ) -> Result<(String, u64, u64), AudioError> {
     let (file_sha256, byte_length) = hash_file_sha256(path)?;
-    // Verify ID3v2.4 tag block header is present (FR-09: validate tags + decode + duration)
+    // Verify ID3v2.4 tag block header + frame structure (ADR-07 / FR-09)
     {
         use std::io::Read;
         let mut hdr = [0u8; 10];
@@ -195,6 +195,52 @@ pub fn verify_mp3_derivative(
         if &hdr[0..3] != b"ID3" || hdr[3] != 4 {
             return Err(AudioError::FormatMismatch(
                 "MP3 missing required ID3v2.4 tag block".into(),
+            ));
+        }
+        let tag_size = (((hdr[6] & 0x7F) as usize) << 21)
+            | (((hdr[7] & 0x7F) as usize) << 14)
+            | (((hdr[8] & 0x7F) as usize) << 7)
+            | ((hdr[9] & 0x7F) as usize);
+        if tag_size < 10 {
+            return Err(AudioError::FormatMismatch(
+                "ID3v2.4 tag block contains no metadata frames".into(),
+            ));
+        }
+        let inspect_len = tag_size.min(256 * 1024);
+        let mut tag_buf = vec![0u8; inspect_len];
+        f.read_exact(&mut tag_buf)
+            .map_err(|e| AudioError::FormatMismatch(format!("truncated ID3v2.4 tag block: {e}")))?;
+        // Walk ID3v2.4 frames to ensure at least one valid metadata frame (TIT2/TRCK/TALB/TPE1/APIC/TXXX) exists.
+        let mut off = 0usize;
+        let mut valid_frames = 0usize;
+        while off + 10 <= tag_buf.len() {
+            let id = &tag_buf[off..off + 4];
+            if id == [0, 0, 0, 0] {
+                break;
+            }
+            if !id
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+            {
+                return Err(AudioError::FormatMismatch(
+                    "malformed ID3v2.4 frame identifier".into(),
+                ));
+            }
+            let fsize = (((tag_buf[off + 4] & 0x7F) as usize) << 21)
+                | (((tag_buf[off + 5] & 0x7F) as usize) << 14)
+                | (((tag_buf[off + 6] & 0x7F) as usize) << 7)
+                | ((tag_buf[off + 7] & 0x7F) as usize);
+            if fsize == 0 || off + 10 + fsize > tag_size {
+                return Err(AudioError::FormatMismatch(
+                    "malformed ID3v2.4 frame length".into(),
+                ));
+            }
+            valid_frames += 1;
+            off += 10 + fsize;
+        }
+        if valid_frames == 0 {
+            return Err(AudioError::FormatMismatch(
+                "ID3v2.4 tag block contains zero valid metadata frames".into(),
             ));
         }
     }
@@ -253,15 +299,130 @@ pub fn verify_mp3_derivative(
         decoded_frames += decoded.frames() as u64;
     }
 
-    // Account for LAME encoder delay (~576-1105 samples) + trailing frame padding (up to 1152*2 = 2304 samples)
-    let diff = decoded_frames.abs_diff(expected_source_frames);
-    if diff > 4096 {
+    // Account for LAME Xing/Info encoder delay + trailing padding when reported by Symphonia,
+    // falling back to the bounded 4096-frame window when delay/padding metadata is absent (FR-09, ADR-07).
+    let delay_padding = params.delay.unwrap_or(0) as u64 + params.padding.unwrap_or(0) as u64;
+    let effective_frames = if delay_padding > 0 && decoded_frames > delay_padding {
+        decoded_frames - delay_padding
+    } else {
+        decoded_frames
+    };
+    let diff = effective_frames.abs_diff(expected_source_frames);
+    let max_tolerance = if delay_padding > 0 { 2304 } else { 4096 };
+    if diff > max_tolerance {
         return Err(AudioError::FormatMismatch(format!(
-            "MP3 playback length {decoded_frames} frames deviates from source {expected_source_frames} by {diff} frames"
+            "MP3 playback length {effective_frames} frames (raw {decoded_frames}, delay+pad {delay_padding}) deviates from source {expected_source_frames} by {diff} frames"
         )));
     }
 
     Ok((file_sha256, byte_length, decoded_frames))
+}
+
+/// Extract existing VorbisComment / container tags and embedded cover art from a verified lossless file
+/// so offline portable re-encoding preserves metadata without optical reads (FR-09).
+pub fn read_tags_from_lossless(path: &Path, fallback_track_num: u8, track_total: u8) -> TrackTags {
+    use symphonia::core::meta::StandardTagKey;
+
+    let mut tags = TrackTags {
+        track_number: fallback_track_num,
+        track_total,
+        title: format!("Track {:02}", fallback_track_num),
+        ..TrackTags::default()
+    };
+
+    let Ok(file) = File::open(path) else {
+        return tags;
+    };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let Ok(mut probed) = symphonia::default::get_probe().format(
+        &hint,
+        mss,
+        &FormatOptions::default(),
+        &MetadataOptions::default(),
+    ) else {
+        return tags;
+    };
+
+    let mut apply_rev = |rev: &symphonia::core::meta::MetadataRevision| {
+        for tag in rev.tags() {
+            let val = tag.value.to_string();
+            let key_upper = tag.key.to_ascii_uppercase();
+            match tag.std_key {
+                Some(StandardTagKey::Album) => tags.album = val,
+                Some(StandardTagKey::TrackTitle) => tags.title = val,
+                Some(StandardTagKey::Artist) => tags.artist = val,
+                Some(StandardTagKey::AlbumArtist) => tags.album_artist = val,
+                Some(StandardTagKey::Date) => tags.date = val,
+                Some(StandardTagKey::OriginalDate) => tags.original_date = val,
+                Some(StandardTagKey::Genre) => tags.genre = val,
+                Some(StandardTagKey::Composer) => tags.composer = val,
+                Some(StandardTagKey::IdentIsrc) => tags.isrc = val,
+                Some(StandardTagKey::DiscNumber) => {
+                    if let Ok(n) = val.split('/').next().unwrap_or(&val).parse::<u16>() {
+                        tags.disc_number = n.max(1);
+                    }
+                }
+                Some(StandardTagKey::DiscTotal) => {
+                    if let Ok(n) = val.parse::<u16>() {
+                        tags.disc_total = n.max(1);
+                    }
+                }
+                Some(StandardTagKey::TrackNumber) => {
+                    if let Ok(n) = val.split('/').next().unwrap_or(&val).parse::<u8>() {
+                        tags.track_number = n.max(1);
+                    }
+                }
+                Some(StandardTagKey::TrackTotal) => {
+                    if let Ok(n) = val.parse::<u8>() {
+                        tags.track_total = n.max(1);
+                    }
+                }
+                Some(StandardTagKey::MusicBrainzAlbumId) => tags.musicbrainz_album_id = Some(val),
+                Some(StandardTagKey::MusicBrainzTrackId) => tags.musicbrainz_track_id = Some(val),
+                Some(StandardTagKey::ReplayGainTrackGain) => tags.replaygain_track_gain = Some(val),
+                Some(StandardTagKey::ReplayGainTrackPeak) => tags.replaygain_track_peak = Some(val),
+                Some(StandardTagKey::ReplayGainAlbumGain) => tags.replaygain_album_gain = Some(val),
+                Some(StandardTagKey::ReplayGainAlbumPeak) => tags.replaygain_album_peak = Some(val),
+                _ => match key_upper.as_str() {
+                    "ORIGINALDATE" => tags.original_date = val,
+                    "ALBUMARTIST" => tags.album_artist = val,
+                    "MUSICBRAINZ_ALBUMID" => tags.musicbrainz_album_id = Some(val),
+                    "MUSICBRAINZ_TRACKID" => tags.musicbrainz_track_id = Some(val),
+                    "REPLAYGAIN_TRACK_GAIN" => tags.replaygain_track_gain = Some(val),
+                    "REPLAYGAIN_TRACK_PEAK" => tags.replaygain_track_peak = Some(val),
+                    "REPLAYGAIN_ALBUM_GAIN" => tags.replaygain_album_gain = Some(val),
+                    "REPLAYGAIN_ALBUM_PEAK" => tags.replaygain_album_peak = Some(val),
+                    _ => {}
+                },
+            }
+        }
+        if tags.cover_art.is_none()
+            && let Some(vis) = rev.visuals().first()
+        {
+            tags.cover_art = Some(rcr_core::CoverArt {
+                mime_type: vis.media_type.clone(),
+                width: vis.dimensions.map(|d| d.width).unwrap_or(0),
+                height: vis.dimensions.map(|d| d.height).unwrap_or(0),
+                data: vis.data.to_vec(),
+                source: "embedded_lossless".into(),
+            });
+        }
+    };
+
+    if let Some(meta) = probed.metadata.get()
+        && let Some(rev) = meta.current()
+    {
+        apply_rev(rev);
+    }
+    if let Some(rev) = probed.format.metadata().current() {
+        apply_rev(rev);
+    }
+
+    tags
 }
 
 /// Offline recheck of an archived lossless file distinguishing Missing, Retagged, Corrupted, and Verified (FR-17).

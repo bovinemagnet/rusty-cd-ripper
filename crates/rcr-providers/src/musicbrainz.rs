@@ -213,15 +213,14 @@ impl MusicBrainzClient {
                     });
                 }
                 CacheLookup::Fresh(CachedEntryKind::Absence) => {
-                    if self.offline {
-                        return Ok(LookupOutcome {
-                            candidates: Vec::new(),
-                            from_cache: true,
-                            stale_offline: false,
-                            fuzzy_toc_fallback: false,
-                            requires_user_selection: false,
-                        });
-                    }
+                    // Honor the 1-hour absence TTL online AND offline (ADR-06) to avoid hammering MusicBrainz for 404 discs.
+                    return Ok(LookupOutcome {
+                        candidates: Vec::new(),
+                        from_cache: true,
+                        stale_offline: false,
+                        fuzzy_toc_fallback: false,
+                        requires_user_selection: false,
+                    });
                 }
                 CacheLookup::StaleOffline(CachedEntryKind::Absence) => {
                     return Ok(LookupOutcome {
@@ -241,7 +240,7 @@ impl MusicBrainzClient {
         }
 
         let exact_url = format!(
-            "{}/discid/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups",
+            "{}/discid/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups+genres",
             self.base_url, disc_id
         );
         match self.get_with_retry(&exact_url).await? {
@@ -265,7 +264,7 @@ impl MusicBrainzClient {
                 }
                 let encoded_toc = toc_param.replace(' ', "+");
                 let fuzzy_url = format!(
-                    "{}/discid/{}?toc={}&fmt=json&inc=recordings+artist-credits+labels+release-groups",
+                    "{}/discid/{}?toc={}&fmt=json&inc=recordings+artist-credits+labels+release-groups+genres",
                     self.base_url, disc_id, encoded_toc
                 );
                 match self.get_with_retry(&fuzzy_url).await? {
@@ -291,6 +290,58 @@ impl MusicBrainzClient {
         }
     }
 
+    /// Fetch a single release by MBID with full tracklists, genres, and composer relations (ADR-06).
+    pub async fn lookup_release_by_mbid(
+        &self,
+        release_mbid: &str,
+        layout: &DiscLayout,
+        cache: Option<&ProviderCache>,
+    ) -> Result<Option<ReleaseCandidate>, MusicBrainzError> {
+        let cache_key = format!("release:{release_mbid}");
+        if let Some(c) = cache {
+            match c.get("musicbrainz", &cache_key, Utc::now(), self.offline) {
+                Ok(CacheLookup::Fresh(CachedEntryKind::Hit(json)))
+                | Ok(CacheLookup::StaleOffline(CachedEntryKind::Hit(json))) => {
+                    let parsed = parse_single_release_response(&json, layout, false)?;
+                    return Ok(parsed.into_iter().next());
+                }
+                Ok(CacheLookup::Fresh(CachedEntryKind::Absence))
+                | Ok(CacheLookup::StaleOffline(CachedEntryKind::Absence)) => {
+                    return Ok(None);
+                }
+                Ok(CacheLookup::Miss) | Err(_) => {}
+            }
+        }
+        if self.offline {
+            return Err(MusicBrainzError::OfflineMode);
+        }
+        let url = format!(
+            "{}/release/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups+genres+artist-rels",
+            self.base_url, release_mbid
+        );
+        match self.get_with_retry(&url).await? {
+            Some(body) => {
+                if let Some(c) = cache {
+                    let _ = c.put_hit("musicbrainz", &cache_key, &body, Utc::now());
+                }
+                let mut parsed = parse_single_release_response(&body, layout, false)?;
+                // Prefer the medium whose track count matches the physical disc if multi-disc!
+                let phys_count = layout.audio_tracks.len();
+                if let Some(idx) = parsed.iter().position(|c| c.track_count == phys_count) {
+                    Ok(Some(parsed.swap_remove(idx)))
+                } else {
+                    Ok(parsed.into_iter().next())
+                }
+            }
+            None => {
+                if let Some(c) = cache {
+                    let _ = c.put_absence("musicbrainz", &cache_key, Utc::now());
+                }
+                Ok(None)
+            }
+        }
+    }
+
     /// Look up releases by UPC/EAN barcode (FR-10, ADR-06).
     pub async fn lookup_by_barcode(
         &self,
@@ -306,6 +357,7 @@ impl MusicBrainzClient {
     }
 
     /// Search releases by barcode or free-text artist/title (FR-10).
+    /// Automatically enriches trackless search results via `GET /ws/2/release/{mbid}` (ADR-06).
     pub async fn search_releases(
         &self,
         query: &str,
@@ -321,10 +373,25 @@ impl MusicBrainzClient {
         );
         match self.get_with_retry(&url).await? {
             Some(body) => {
-                let candidates = parse_discid_response(&body, layout, false)?;
+                let raw_candidates = parse_discid_response(&body, layout, false)?;
+                let mut enriched = Vec::with_capacity(raw_candidates.len());
+                let mut followup_count = 0usize;
+                for cand in raw_candidates {
+                    if cand.track_count == 0 && followup_count < 5 {
+                        followup_count += 1;
+                        if let Ok(Some(full)) = self
+                            .lookup_release_by_mbid(&cand.release_mbid, layout, None)
+                            .await
+                        {
+                            enriched.push(full);
+                            continue;
+                        }
+                    }
+                    enriched.push(cand);
+                }
                 Ok(LookupOutcome {
-                    requires_user_selection: candidates.len() > 1,
-                    candidates,
+                    requires_user_selection: enriched.len() > 1,
+                    candidates: enriched,
                     from_cache: false,
                     stale_offline: false,
                     fuzzy_toc_fallback: false,
@@ -357,11 +424,20 @@ impl MusicBrainzClient {
                 || resp.status == StatusCode::SERVICE_UNAVAILABLE.as_u16();
             if is_transient && attempts < self.max_retries {
                 attempts += 1;
-                let backoff = resp
-                    .retry_after_secs
-                    .map(Duration::from_secs)
-                    .unwrap_or_else(|| self.base_backoff.saturating_mul(1u32 << attempts.min(4)));
-                tokio::time::sleep(backoff.min(Duration::from_secs(5))).await;
+                let jitter_ms = (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.subsec_millis())
+                    .unwrap_or(0)
+                    % 150) as u64;
+                let backoff = if let Some(ra) = resp.retry_after_secs {
+                    Duration::from_secs(ra.min(30))
+                } else {
+                    self.base_backoff
+                        .saturating_mul(1u32 << attempts.min(4))
+                        .saturating_add(Duration::from_millis(jitter_ms))
+                        .min(Duration::from_secs(15))
+                };
+                tokio::time::sleep(backoff).await;
                 continue;
             }
 
@@ -403,7 +479,16 @@ struct MbRelease {
     #[serde(default, rename = "release-group")]
     release_group: Option<MbReleaseGroup>,
     #[serde(default)]
+    genres: Vec<MbGenre>,
+    #[serde(default)]
     media: Vec<MbMedium>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbGenre {
+    name: String,
+    #[serde(default)]
+    count: i64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -437,6 +522,8 @@ struct MbLabel {
 struct MbReleaseGroup {
     #[serde(default, rename = "first-release-date")]
     first_release_date: Option<String>,
+    #[serde(default)]
+    genres: Vec<MbGenre>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -472,6 +559,53 @@ struct MbRecording {
     id: String,
     #[serde(default)]
     isrcs: Vec<String>,
+    #[serde(default)]
+    relations: Vec<MbRelation>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRelation {
+    #[serde(default, rename = "type")]
+    rel_type: String,
+    #[serde(default)]
+    artist: Option<MbRelationArtist>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbRelationArtist {
+    #[serde(default)]
+    name: String,
+}
+
+fn extract_primary_genre(rel: &MbRelease) -> String {
+    let mut all: Vec<(&str, i64)> = rel
+        .genres
+        .iter()
+        .map(|g| (g.name.as_str(), g.count))
+        .collect();
+    if let Some(ref rg) = rel.release_group {
+        for g in &rg.genres {
+            all.push((g.name.as_str(), g.count));
+        }
+    }
+    all.sort_by_key(|a| std::cmp::Reverse(a.1));
+    all.first()
+        .map(|(n, _)| (*n).to_string())
+        .unwrap_or_default()
+}
+
+fn extract_composer(rec: Option<&MbRecording>) -> String {
+    let Some(rec) = rec else {
+        return String::new();
+    };
+    let names: Vec<&str> = rec
+        .relations
+        .iter()
+        .filter(|r| r.rel_type.eq_ignore_ascii_case("composer"))
+        .filter_map(|r| r.artist.as_ref().map(|a| a.name.as_str()))
+        .filter(|n| !n.is_empty())
+        .collect();
+    names.join("; ")
 }
 
 fn map_credits(raw: &[MbArtistCredit]) -> Vec<ArtistCredit> {
@@ -484,6 +618,16 @@ fn map_credits(raw: &[MbArtistCredit]) -> Vec<ArtistCredit> {
         .collect()
 }
 
+pub fn parse_single_release_response(
+    json: &str,
+    layout: &DiscLayout,
+    exact_disc_id_match: bool,
+) -> Result<Vec<ReleaseCandidate>, MusicBrainzError> {
+    let rel: MbRelease =
+        serde_json::from_str(json).map_err(|e| MusicBrainzError::Parse(e.to_string()))?;
+    Ok(parse_releases_vec(vec![rel], layout, exact_disc_id_match))
+}
+
 pub fn parse_discid_response(
     json: &str,
     layout: &DiscLayout,
@@ -491,11 +635,23 @@ pub fn parse_discid_response(
 ) -> Result<Vec<ReleaseCandidate>, MusicBrainzError> {
     let resp: MbDiscResponse =
         serde_json::from_str(json).map_err(|e| MusicBrainzError::Parse(e.to_string()))?;
+    Ok(parse_releases_vec(
+        resp.releases,
+        layout,
+        exact_disc_id_match,
+    ))
+}
 
+fn parse_releases_vec(
+    releases: Vec<MbRelease>,
+    layout: &DiscLayout,
+    exact_disc_id_match: bool,
+) -> Vec<ReleaseCandidate> {
     let mut out = Vec::new();
     let physical_track_count = layout.audio_tracks.len();
 
-    for rel in resp.releases {
+    for rel in releases {
+        let genre_str = extract_primary_genre(&rel);
         let album_credits = map_credits(&rel.artist_credit);
         let album_artist_str = if album_credits.is_empty() {
             "Unknown Artist".to_string()
@@ -534,6 +690,7 @@ pub fn parse_discid_response(
             meta.album_artist_credits = album_credits;
             meta.release_date = EditableField::from_provider(rel.date.clone().unwrap_or_default());
             meta.original_date = EditableField::from_provider(original_date);
+            meta.genre = EditableField::from_provider(&genre_str);
             meta.is_compilation = is_compilation;
             meta.country = rel.country.clone();
             meta.catalog_number = catalog_number.clone();
@@ -585,12 +742,13 @@ pub fn parse_discid_response(
                         .and_then(|r| r.isrcs.first())
                         .cloned()
                         .unwrap_or_default();
+                    let composer_str = extract_composer(mb_t.recording.as_ref());
                     tracks_meta.push(TrackMetadata {
                         number: phys.number,
                         title: EditableField::from_provider(&mb_t.title),
                         artist: EditableField::from_provider(&t_artist),
                         artist_credits: t_credits,
-                        composer: EditableField::default(),
+                        composer: EditableField::from_provider(composer_str),
                         isrc: EditableField::from_provider(isrc),
                         release_track_mbid: mb_t.id.clone(),
                         recording_mbid: mb_t.recording.as_ref().map(|r| r.id.clone()),
@@ -607,7 +765,7 @@ pub fn parse_discid_response(
                 album_artist_credits: album_credits.clone(),
                 release_date: EditableField::from_provider(rel.date.clone().unwrap_or_default()),
                 original_date: EditableField::from_provider(&original_date),
-                genre: EditableField::default(),
+                genre: EditableField::from_provider(&genre_str),
                 disc_number: med.position.max(1),
                 disc_total: medium_count,
                 is_compilation: is_compilation
@@ -645,7 +803,7 @@ pub fn parse_discid_response(
         }
     }
 
-    Ok(out)
+    out
 }
 
 fn url_encode_simple(s: &str) -> String {

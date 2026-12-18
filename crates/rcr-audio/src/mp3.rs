@@ -3,17 +3,18 @@ use crate::spool::AudioError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdin, Command, Stdio};
 
 /// Optional MP3 portable derivative encoder (FR-09, ADR-07, A11).
-/// Uses external `lame` binary with presets V0, V2, or 320 kbps CBR and prepends an ID3v2.4 tag block
-/// following the ADR-07 Picard mapping. Never requires optical re-reads.
+/// Streams PCM directly into external `lame` binary stdin (no extra uncompressed PCM temp file on disk)
+/// with presets V0, V2, or 320 kbps CBR and prepends an ID3v2.4 tag block following ADR-07 Picard mapping.
 pub struct Mp3Encoder {
     path: PathBuf,
+    raw_mp3_path: PathBuf,
     preset: Mp3Preset,
     tags: TrackTags,
-    temp_pcm_path: PathBuf,
-    temp_pcm: File,
+    child: Child,
+    stdin: Option<ChildStdin>,
     total_frames: u64,
 }
 
@@ -41,36 +42,8 @@ impl Mp3Encoder {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temp_pcm_path = path.with_extension("mp3.pcm.tmp");
-        let temp_pcm = File::create(&temp_pcm_path)?;
-        Ok(Self {
-            path,
-            preset,
-            tags,
-            temp_pcm_path,
-            temp_pcm,
-            total_frames: 0,
-        })
-    }
-}
+        let raw_mp3_path = path.with_extension("mp3.raw.tmp");
 
-impl Encoder for Mp3Encoder {
-    fn write_frames(&mut self, frames: &[[i16; 2]]) -> Result<(), AudioError> {
-        let mut buf = Vec::with_capacity(frames.len() * 4);
-        for &[l, r] in frames {
-            buf.extend_from_slice(&l.to_le_bytes());
-            buf.extend_from_slice(&r.to_le_bytes());
-        }
-        self.temp_pcm.write_all(&buf)?;
-        self.total_frames += frames.len() as u64;
-        Ok(())
-    }
-
-    fn finish(mut self: Box<Self>) -> Result<StagedFile, AudioError> {
-        self.temp_pcm.flush()?;
-        drop(self.temp_pcm);
-
-        let raw_mp3_path = self.path.with_extension("mp3.raw.tmp");
         let mut cmd = Command::new("lame");
         cmd.args([
             "-r",
@@ -84,7 +57,7 @@ impl Encoder for Mp3Encoder {
             "j",
             "--silent",
         ]);
-        match self.preset {
+        match preset {
             Mp3Preset::V0 => {
                 cmd.args(["-V", "0"]);
             }
@@ -95,14 +68,54 @@ impl Encoder for Mp3Encoder {
                 cmd.args(["-b", "320"]);
             }
         }
-        cmd.arg(&self.temp_pcm_path).arg(&raw_mp3_path);
+        cmd.arg("-")
+            .arg(&raw_mp3_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
 
-        let status = cmd
-            .status()
-            .map_err(|e| AudioError::Mp3(format!("failed to invoke lame: {e}")))?;
-        let _ = std::fs::remove_file(&self.temp_pcm_path);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| AudioError::Mp3(format!("failed to spawn lame: {e}")))?;
+        let stdin = child.stdin.take();
+
+        Ok(Self {
+            path,
+            raw_mp3_path,
+            preset,
+            tags,
+            child,
+            stdin,
+            total_frames: 0,
+        })
+    }
+}
+
+impl Encoder for Mp3Encoder {
+    fn write_frames(&mut self, frames: &[[i16; 2]]) -> Result<(), AudioError> {
+        let mut buf = Vec::with_capacity(frames.len() * 4);
+        for &[l, r] in frames {
+            buf.extend_from_slice(&l.to_le_bytes());
+            buf.extend_from_slice(&r.to_le_bytes());
+        }
+        if let Some(ref mut stdin) = self.stdin {
+            stdin.write_all(&buf)?;
+        }
+        self.total_frames += frames.len() as u64;
+        Ok(())
+    }
+
+    fn finish(mut self: Box<Self>) -> Result<StagedFile, AudioError> {
+        // Close stdin so LAME flushes and terminates cleanly.
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.flush();
+        }
+        let status = self
+            .child
+            .wait()
+            .map_err(|e| AudioError::Mp3(format!("failed waiting for lame: {e}")))?;
         if !status.success() {
-            let _ = std::fs::remove_file(&raw_mp3_path);
+            let _ = std::fs::remove_file(&self.raw_mp3_path);
             return Err(AudioError::Mp3(format!(
                 "lame exited with non-zero status {status}"
             )));
@@ -116,7 +129,7 @@ impl Encoder for Mp3Encoder {
             .truncate(true)
             .open(&self.path)?;
         final_file.write_all(&id3)?;
-        let mut raw_mp3 = File::open(&raw_mp3_path)?;
+        let mut raw_mp3 = File::open(&self.raw_mp3_path)?;
         let mut copy_buf = [0u8; 64 * 1024];
         loop {
             let n = raw_mp3.read(&mut copy_buf)?;
@@ -127,7 +140,7 @@ impl Encoder for Mp3Encoder {
         }
         final_file.sync_all()?;
         drop(raw_mp3);
-        let _ = std::fs::remove_file(&raw_mp3_path);
+        let _ = std::fs::remove_file(&self.raw_mp3_path);
 
         let (file_sha256, byte_length) = hash_file_sha256(&self.path)?;
         Ok(StagedFile {

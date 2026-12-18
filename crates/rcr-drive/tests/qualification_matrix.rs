@@ -45,8 +45,8 @@ fn golden_two_track_secure_rip_matches_prd_section_5_and_partial_track2_identica
     assert!(o1.min_independent_reads >= 2);
     assert!(o2.min_independent_reads >= 2);
 
-    let mut combined = o1.pcm_bytes.unwrap();
-    combined.extend_from_slice(o2.pcm_bytes.as_ref().unwrap());
+    let mut combined = o1.read_pcm_bytes().unwrap();
+    combined.extend_from_slice(&o2.read_pcm_bytes().unwrap());
     assert_eq!(sha256_hex(&combined), GOLDEN_BOTH_SHA256);
 
     // FR-06: Selecting ONLY Track 2 yields identical bytes to Track 2 from a full rip.
@@ -63,7 +63,7 @@ fn golden_two_track_secure_rip_matches_prd_section_5_and_partial_track2_identica
         )
         .unwrap();
     assert_eq!(o2_only.pcm_sha256.as_deref(), Some(GOLDEN_TRACK2_SHA256));
-    assert_eq!(o2_only.pcm_bytes, o2.pcm_bytes);
+    assert_eq!(o2_only.read_pcm_bytes(), o2.read_pcm_bytes());
 }
 
 #[test]
@@ -169,7 +169,7 @@ fn missing_edge_guards_block_affected_track_without_silent_padding() {
         .unwrap();
 
     assert_eq!(o1.result, ExtractionResult::Unresolved);
-    assert!(o1.pcm_bytes.is_none());
+    assert!(!o1.has_pcm());
     assert_eq!(o1.unresolved[0].cause, ProblemCause::UnavailableEdge);
     assert_eq!(o2.result, ExtractionResult::SecureLocal);
     assert_eq!(o2.pcm_sha256.as_deref(), Some(GOLDEN_TRACK2_SHA256));
@@ -209,7 +209,7 @@ fn missing_edge_guards_block_affected_track_without_silent_padding() {
     assert_eq!(o1.result, ExtractionResult::SecureLocal);
     assert_eq!(o1.pcm_sha256.as_deref(), Some(GOLDEN_TRACK1_SHA256));
     assert_eq!(o2.result, ExtractionResult::Unresolved);
-    assert!(o2.pcm_bytes.is_none());
+    assert!(!o2.has_pcm());
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn alternating_bytes_exhaust_budget_and_block_publication() {
         )
         .unwrap();
     assert_eq!(o1.result, ExtractionResult::Unresolved);
-    assert!(o1.pcm_bytes.is_none());
+    assert!(!o1.has_pcm());
     assert_eq!(o1.unresolved.len(), 1);
     assert_eq!(o1.unresolved[0].start_lba, Lba(50));
 }
@@ -354,6 +354,50 @@ fn cached_wrong_data_never_earns_secure_badge_while_validated_eviction_recovers(
         .unwrap();
     assert_eq!(out_ev.result, ExtractionResult::RecoveredLocal);
     assert_eq!(out_ev.pcm_sha256.as_deref(), Some(GOLDEN_TRACK1_SHA256));
+}
+
+#[test]
+fn failed_cache_eviction_never_grants_independent_votes() {
+    // Fault every disjoint sector outside Track 1 (LBA 450..1050) so cache eviction reads fail!
+    // Must downgrade to RepeatedUnconfirmed rather than silently granting false Independent votes.
+    let mut faults = Vec::new();
+    for lba in 450..1050 {
+        faults.push(ScriptedFault {
+            lba: Lba(lba),
+            fault: FaultKind::Uncorrectable { attempt: None },
+        });
+    }
+    let cfg = FixtureConfig {
+        name: "eviction-failure".into(),
+        cache_sectors: 64,
+        faults,
+        ..FixtureConfig::default()
+    };
+    let mut drive = SimulatedDrive::from_fixture("sim-evict-fail", cfg);
+    drive.profile_mut().caps.cache_policy = CachePolicy::EvictionValidated {
+        cache_bound_sectors: 64,
+        margin_sectors: 32,
+    };
+    let snap = drive.inspect().unwrap();
+    let mut ext = TrackExtractor::default();
+    let out = ext
+        .extract_track(
+            &mut drive,
+            &snap,
+            &snap.layout.audio_tracks[0],
+            ExtractionMode::Secure,
+            &ExtractionControl::default(),
+            None,
+        )
+        .unwrap();
+    assert_eq!(out.result, ExtractionResult::RepeatedUnconfirmed);
+    assert!(
+        out.warnings
+            .iter()
+            .any(|w| w.contains("Cache eviction could not read enough disjoint sectors")),
+        "expected cache eviction downgrade warning, got: {:?}",
+        out.warnings
+    );
 }
 
 #[test]
@@ -435,7 +479,7 @@ fn c2_only_alert_short_transfer_and_hidden_retries_handled_strictly() {
         )
         .unwrap();
     assert_eq!(out_h.result, ExtractionResult::Unresolved);
-    assert!(out_h.pcm_bytes.is_none());
+    assert!(!out_h.has_pcm());
 }
 
 #[test]
@@ -499,7 +543,7 @@ fn test_and_copy_and_burst_and_disconnect_and_cancel() {
         )
         .unwrap();
     assert_eq!(disc_out.result, ExtractionResult::Interrupted);
-    assert!(disc_out.pcm_bytes.is_none());
+    assert!(!disc_out.has_pcm());
     assert!(matches!(drive_d.inspect(), Err(DriveError::Disconnected)));
 
     // Cancellation stops cleanly

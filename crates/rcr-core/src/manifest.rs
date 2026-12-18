@@ -220,8 +220,13 @@ impl RipManifestV1 {
     /// - Require safe relative paths for all artifacts.
     /// - Validate lowercase 64-hex SHA-256 and 8-digit uppercase AR hex.
     pub fn validate(&self) -> Result<(), ManifestError> {
-        let major = self.schema_version.split('.').next().unwrap_or("");
-        if major != "1" {
+        let valid_v1 = self
+            .schema_version
+            .split_once('.')
+            .is_some_and(|(major, minor)| {
+                major == "1" && !minor.is_empty() && minor.chars().all(|c| c.is_ascii_digit())
+            });
+        if !valid_v1 {
             return Err(ManifestError::UnsupportedMajorVersion(
                 self.schema_version.clone(),
             ));

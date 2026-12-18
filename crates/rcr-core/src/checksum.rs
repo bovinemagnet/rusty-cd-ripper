@@ -233,4 +233,32 @@ mod tests {
         assert_eq!(ar.v1, 0);
         assert_eq!(ar.v2, 0);
     }
+
+    #[test]
+    fn accuraterip_known_answer_independent_vectors() {
+        // Independently computed known-answer vectors for 10,000 stereo frames:
+        // frame k -> L = (k * 17) & 0x7FFF, R = (k * 31) & 0x7FFF
+        let mut pcm = Vec::with_capacity(10_000 * 4);
+        for k in 0..10_000usize {
+            let l = ((k * 17) & 0x7FFF) as i16;
+            let r = ((k * 31) & 0x7FFF) as i16;
+            pcm.extend_from_slice(&l.to_le_bytes());
+            pcm.extend_from_slice(&r.to_le_bytes());
+        }
+        let interior = compute_accuraterip(&pcm, false, false).unwrap();
+        assert_eq!(
+            (interior.v1_hex().as_str(), interior.v2_hex().as_str()),
+            ("28ECFD50", "29A877A4")
+        );
+        let first = compute_accuraterip(&pcm, true, false).unwrap();
+        assert_eq!(
+            (first.v1_hex().as_str(), first.v2_hex().as_str()),
+            ("0683BEF8", "072EBEB5")
+        );
+        let last = compute_accuraterip(&pcm, false, true).unwrap();
+        assert_eq!(
+            (last.v1_hex().as_str(), last.v2_hex().as_str()),
+            ("A6D5E224", "A73390B0")
+        );
+    }
 }

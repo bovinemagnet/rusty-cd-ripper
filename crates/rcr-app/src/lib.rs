@@ -10,11 +10,12 @@ pub use journal::{
 };
 pub use publish::{
     FailPoint, PublishError, cleanup_stale_temp_files, preflight_capacity,
-    publish_bytes_no_clobber, publish_file_no_clobber, publish_manifest_snapshot,
-    resolve_safe_destination,
+    preflight_capacity_for_paths, publish_bytes_no_clobber, publish_file_no_clobber,
+    publish_manifest_snapshot, query_available_space_bytes, resolve_safe_destination,
+    verify_job_owns_directory,
 };
 pub use queue::ParallelDriveQueue;
 pub use service::{
     AppError, DriveLockGuard, DriveLockRegistry, RipOutcome, RipRequest, RipService,
-    export_sanitized_diagnostics,
+    export_sanitized_diagnostics, sanitize_diagnostic_text,
 };

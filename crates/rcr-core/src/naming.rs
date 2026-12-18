@@ -118,51 +118,86 @@ pub fn plan_album_paths(
     selected_tracks: &[TrackNumber],
     extension: &str,
 ) -> Result<PlannedAlbumPaths, NamingError> {
-    let album_artist = sanitize_path_component(if metadata.album_artist.value.trim().is_empty() {
+    let album_artist_raw = if metadata.album_artist.value.trim().is_empty() {
         if metadata.is_compilation {
             "Various Artists"
         } else {
             "Unknown Artist"
         }
     } else {
-        &metadata.album_artist.value
-    });
+        metadata.album_artist.value.trim()
+    };
+    let album_artist = sanitize_path_component(album_artist_raw);
 
     let year_raw = if !metadata.release_date.value.trim().is_empty() {
         metadata.release_date.value.trim()
     } else {
         metadata.original_date.value.trim()
     };
-    let year_prefix = if year_raw.len() >= 4 && year_raw[..4].chars().all(|c| c.is_ascii_digit()) {
-        format!("{} - ", &year_raw[..4])
+    let year_only = if year_raw.len() >= 4 && year_raw[..4].chars().all(|c| c.is_ascii_digit()) {
+        &year_raw[..4]
+    } else {
+        ""
+    };
+    let year_prefix = if !year_only.is_empty() {
+        format!("{year_only} - ")
     } else {
         String::new()
     };
 
-    let album_title = if metadata.album.value.trim().is_empty() {
+    let album_title = sanitize_path_component(if metadata.album.value.trim().is_empty() {
         "Unknown Album"
     } else {
         metadata.album.value.trim()
-    };
+    });
     let edition_suffix = metadata
         .edition_suffix
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(|s| format!(" ({s})"))
+        .map(|s| format!(" ({})", sanitize_path_component(s)))
         .unwrap_or_default();
+    let disc_subdir = if metadata.disc_total > 1 {
+        format!("/Disc {:02}", metadata.disc_number.max(1))
+    } else {
+        String::new()
+    };
+    let genre_clean = sanitize_path_component(if metadata.genre.value.trim().is_empty() {
+        "Unknown Genre"
+    } else {
+        metadata.genre.value.trim()
+    });
 
-    let album_segment =
-        sanitize_path_component(&format!("{year_prefix}{album_title}{edition_suffix}"));
+    let rendered_dir = template
+        .album_dir_template
+        .replace("{album_artist}", &album_artist)
+        .replace("{year_prefix}", &year_prefix)
+        .replace("{year}", year_only)
+        .replace("{album}", &album_title)
+        .replace("{edition_suffix}", &edition_suffix)
+        .replace("{disc_subdir}", &disc_subdir)
+        .replace(
+            "{disc_number}",
+            &format!("{:02}", metadata.disc_number.max(1)),
+        )
+        .replace("{genre}", &genre_clean);
 
     let mut album_rel_dir = PathBuf::new();
-    album_rel_dir.push(album_artist);
-    album_rel_dir.push(album_segment);
-    if metadata.disc_total > 1 {
-        album_rel_dir.push(sanitize_path_component(&format!(
-            "Disc {:02}",
-            metadata.disc_number.max(1)
-        )));
+    for raw_seg in rendered_dir.split(['/', '\\']) {
+        let seg = raw_seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == ".." {
+            return Err(NamingError::PathTraversal(rendered_dir));
+        }
+        if seg == "." {
+            continue;
+        }
+        album_rel_dir.push(sanitize_path_component(seg));
+    }
+    if album_rel_dir.as_os_str().is_empty() {
+        return Err(NamingError::EmptyPathSegment);
     }
     validate_safe_relative_path(&album_rel_dir)?;
 
@@ -281,6 +316,29 @@ mod tests {
         assert!(matches!(
             plan_album_paths(&tpl, &meta, &[t1, t2], "flac"),
             Err(NamingError::DuplicateDestination(_))
+        ));
+
+        // Custom album_dir_template is honored and traversal is rejected (FR-13)
+        meta.album_artist = EditableField::from_provider("AC/DC");
+        meta.album = EditableField::from_provider("Back in Black");
+        meta.release_date = EditableField::from_provider("1980-07-25");
+        meta.genre = EditableField::from_provider("Rock");
+        let custom = NamingTemplate {
+            album_dir_template: "{genre}/{album_artist}/{year} - {album}".into(),
+            ..NamingTemplate::default()
+        };
+        let planned = plan_album_paths(&custom, &meta, &[t1], "flac").unwrap();
+        assert_eq!(
+            planned.album_rel_dir,
+            PathBuf::from("Rock/AC_DC/1980 - Back in Black")
+        );
+        let evil = NamingTemplate {
+            album_dir_template: "../escape/{album}".into(),
+            ..NamingTemplate::default()
+        };
+        assert!(matches!(
+            plan_album_paths(&evil, &meta, &[t1], "flac"),
+            Err(NamingError::PathTraversal(_))
         ));
     }
 

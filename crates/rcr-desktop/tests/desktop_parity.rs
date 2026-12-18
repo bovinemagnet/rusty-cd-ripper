@@ -513,3 +513,94 @@ fn desktop_ui_interaction_p95_under_100ms_under_live_event_load() {
         p95_us
     );
 }
+
+#[test]
+fn desktop_discard_restores_baseline_first_run_persists_mp3_presets_and_fr11_edits() {
+    let dir = tempdir().unwrap();
+    let settings = dir.path().join("settings.json");
+
+    // 1. Fresh launch with settings_path starts on FirstRun until acknowledged!
+    let mut ctrl = DesktopController::new(
+        Journal::open_in_memory().unwrap(),
+        dir.path().join("Archive"),
+    )
+    .with_settings_path(Some(settings.clone()));
+    assert_eq!(ctrl.screen, rcr_desktop::AppScreen::FirstRun);
+    ctrl.acknowledge_first_run(false);
+    assert_eq!(ctrl.screen, rcr_desktop::AppScreen::Workspace);
+    assert!(ctrl.network_disclosure_acknowledged);
+
+    // Second launch with persisted settings.json skips FirstRun directly to Workspace!
+    let mut ctrl2 = DesktopController::new(
+        Journal::open_in_memory().unwrap(),
+        dir.path().join("Archive"),
+    )
+    .with_settings_path(Some(settings));
+    assert_eq!(ctrl2.screen, rcr_desktop::AppScreen::Workspace);
+    assert!(ctrl2.network_disclosure_acknowledged);
+
+    // 2. Discard Edits ACTUALLY restores baseline metadata & track rows!
+    ctrl2.load_default_simulator();
+    let orig_album = ctrl2.metadata.as_ref().unwrap().album.value.clone();
+    let orig_t1 = ctrl2.track_rows[0].title.clone();
+    ctrl2.edit_album_title("Temporary Edited Title");
+    ctrl2.edit_track_title(TrackNumber::new(1).unwrap(), "Edited Track 1");
+    assert!(ctrl2.metadata.as_ref().unwrap().has_manual_edits());
+    assert!(!ctrl2.request_discard_edits(false)); // requires confirmation first!
+    assert!(ctrl2.pending_discard_confirmation);
+    assert!(ctrl2.request_discard_edits(true));
+    assert_eq!(ctrl2.metadata.as_ref().unwrap().album.value, orig_album);
+    assert_eq!(ctrl2.track_rows[0].title, orig_t1);
+    assert!(!ctrl2.metadata.as_ref().unwrap().has_manual_edits());
+
+    // 3. Portable MP3 target cycles Off -> V0 -> V2 -> 320 -> Off
+    assert_eq!(ctrl2.portable_mp3_target_label(), "Off");
+    ctrl2.cycle_portable_mp3_target();
+    assert_eq!(ctrl2.portable_mp3_target_label(), "MP3 v0");
+    ctrl2.cycle_portable_mp3_target();
+    assert_eq!(ctrl2.portable_mp3_target_label(), "MP3 v2");
+    ctrl2.cycle_portable_mp3_target();
+    assert_eq!(ctrl2.portable_mp3_target_label(), "MP3 320");
+    ctrl2.cycle_portable_mp3_target();
+    assert_eq!(ctrl2.portable_mp3_target_label(), "Off");
+
+    // 4. FR-11 inline edits (TrackArtist, OriginalDate, DiscNumber/Total, EditionSuffix, TrackComposer, TrackIsrc, AlbumDirTemplate)
+    for (target, val) in [
+        (
+            rcr_desktop::InlineEditTarget::TrackArtist(0),
+            "Guest Artist",
+        ),
+        (rcr_desktop::InlineEditTarget::OriginalDate, "1989"),
+        (rcr_desktop::InlineEditTarget::DiscNumber, "2"),
+        (rcr_desktop::InlineEditTarget::DiscTotal, "3"),
+        (rcr_desktop::InlineEditTarget::EditionSuffix, "Deluxe"),
+        (
+            rcr_desktop::InlineEditTarget::TrackComposer(0),
+            "Composer X",
+        ),
+        (rcr_desktop::InlineEditTarget::TrackIsrc(0), "USRC17607839"),
+        (
+            rcr_desktop::InlineEditTarget::AlbumDirTemplate,
+            "{genre}/{album_artist}/{album}",
+        ),
+    ] {
+        ctrl2.begin_inline_edit(target);
+        if let Some((_, ref mut buf)) = ctrl2.active_edit {
+            buf.clear();
+            buf.push_str(val);
+        }
+        ctrl2.commit_inline_edit();
+    }
+    let m = ctrl2.metadata.as_ref().unwrap();
+    assert_eq!(m.tracks[0].artist.value, "Guest Artist");
+    assert_eq!(ctrl2.track_rows[0].artist, "Guest Artist");
+    assert_eq!(m.original_date.value, "1989");
+    assert_eq!((m.disc_number, m.disc_total), (2, 3));
+    assert_eq!(m.edition_suffix.as_deref(), Some("Deluxe"));
+    assert_eq!(m.tracks[0].composer.value, "Composer X");
+    assert_eq!(m.tracks[0].isrc.value, "USRC17607839");
+    assert_eq!(
+        ctrl2.naming.album_dir_template,
+        "{genre}/{album_artist}/{album}"
+    );
+}

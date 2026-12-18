@@ -1,23 +1,24 @@
 use crate::journal::{ArtifactIntentRecord, JobRecord, Journal, JournalError, TrackRunRecord};
 use crate::publish::{
-    FailPoint, PublishError, cleanup_stale_temp_files, preflight_capacity,
+    FailPoint, PublishError, cleanup_stale_temp_files, preflight_capacity_for_paths,
     publish_bytes_no_clobber, publish_file_no_clobber, publish_manifest_snapshot,
-    resolve_safe_destination,
+    resolve_safe_destination, verify_job_owns_directory,
 };
 use chrono::Utc;
 use rcr_audio::{
     AudioCodec, AudioError, CueTrackEntry, Encoder, FlacEncoder, Mp3Encoder, Mp3Preset, PcmSpool,
-    TrackTags, WavEncoder, generate_per_file_cue, recheck_lossless_artifact,
-    stream_decode_lossless_frames, verify_lossless_against_source, verify_mp3_derivative,
+    TrackTags, WavEncoder, generate_per_file_cue, read_tags_from_lossless,
+    recheck_lossless_artifact, stream_decode_lossless_frames, verify_lossless_against_source,
+    verify_mp3_derivative,
 };
 use rcr_core::{
-    AccurateRipManifest, AlbumMetadata, ApplicationManifest, ArtifactManifest, BYTES_PER_FRAME,
-    DiscManifest, Drive, DriveError, DriveManifest, EventKind, ExtractionManifest, ExtractionMode,
-    ExtractionResult, FileRecheckStatus, FileValidationOutcome, JobEvent, JobPhase,
-    MANIFEST_SCHEMA_VERSION, NamingTemplate, POLICY_VERSION, ProgressCoalescer,
-    ReverificationEntry, ReverificationRecord, RipManifestV1, SecurePolicyConfig,
-    SelectionManifest, SettingsManifest, TrackManifest, TrackNumber, accuraterip_disc_id,
-    musicbrainz_disc_id, plan_album_paths, render_text_report, sha256_hex,
+    AccurateRipChecksums, AccurateRipManifest, AlbumMetadata, ApplicationManifest,
+    ArtifactManifest, BYTES_PER_FRAME, DiscManifest, Drive, DriveError, DriveManifest, EventKind,
+    ExtractionManifest, ExtractionMode, ExtractionResult, FileRecheckStatus, FileValidationOutcome,
+    JobEvent, JobPhase, MANIFEST_SCHEMA_VERSION, NamingTemplate, POLICY_VERSION, ProblemOutcome,
+    ProgressCoalescer, ReverificationEntry, ReverificationRecord, RipManifestV1,
+    SecurePolicyConfig, SelectionManifest, SettingsManifest, TrackManifest, TrackNumber,
+    accuraterip_disc_id, musicbrainz_disc_id, plan_album_paths, render_text_report, sha256_hex,
 };
 use rcr_drive::{ExtractionControl, TrackExtractor};
 use rcr_providers::{
@@ -186,6 +187,10 @@ impl RipService {
         }
     }
 
+    pub fn with_locks(journal: Journal, locks: DriveLockRegistry) -> Self {
+        Self { journal, locks }
+    }
+
     pub fn journal(&self) -> &Journal {
         &self.journal
     }
@@ -211,7 +216,19 @@ impl RipService {
     ) -> Result<RipOutcome, AppError> {
         let _drive_guard = self.locks.try_lock(drive.id())?;
         let profile = drive.profile();
-        self.journal.upsert_drive_profile(&profile)?;
+        // Never overwrite a calibrated/known profile in SQLite with an uncalibrated default profile!
+        let existing_profile = self
+            .journal
+            .get_drive_profile(&profile.key.canonical_id())
+            .ok()
+            .flatten();
+        let should_upsert = match existing_profile {
+            None => true,
+            Some(ref saved) => profile.offset.is_known() || !saved.offset.is_known(),
+        };
+        if should_upsert {
+            self.journal.upsert_drive_profile(&profile)?;
+        }
 
         let snapshot = drive.inspect()?;
         let layout = &snapshot.layout;
@@ -264,6 +281,18 @@ impl RipService {
             primary_lossless.extension(),
         )?;
         let archive_album_dir = req.archive_root.join(&primary_plan.album_rel_dir);
+        let sibling_wav_root = req.wav_root.clone().unwrap_or_else(|| {
+            req.archive_root
+                .parent()
+                .unwrap_or(&req.archive_root)
+                .join("WAV")
+        });
+        let portable_root_resolved = req.portable_root.clone().unwrap_or_else(|| {
+            req.archive_root
+                .parent()
+                .unwrap_or(&req.archive_root)
+                .join("Portable")
+        });
 
         // Preflight capacity check (PRD §7: never assume FLAC compression savings; 2x PCM for Test & Copy)
         let total_selected_frames: u64 = selected_tracks
@@ -279,7 +308,20 @@ impl RipService {
         };
         let required_capacity =
             pcm_bytes_total.saturating_mul(spool_multiplier + req.targets.len().max(1) as u64);
-        preflight_capacity(required_capacity, req.simulated_free_bytes)?;
+        let scratch_dir_probe = std::env::temp_dir();
+        let mut preflight_paths: Vec<&Path> =
+            vec![scratch_dir_probe.as_path(), req.archive_root.as_path()];
+        if has_flac && has_wav {
+            preflight_paths.push(sibling_wav_root.as_path());
+        }
+        if req.targets.iter().any(|c| matches!(c, AudioCodec::Mp3(_))) {
+            preflight_paths.push(portable_root_resolved.as_path());
+        }
+        preflight_capacity_for_paths(
+            &preflight_paths,
+            required_capacity,
+            req.simulated_free_bytes,
+        )?;
 
         // Check resume identity or create a new job (FR-16, ADR-08 §4)
         let (job_id, existing_completed_tracks, existing_artifacts_by_track) =
@@ -412,7 +454,7 @@ impl RipService {
             );
         }
 
-        // Pre-check no-clobber destinations when NOT resuming (FR-13)
+        // Pre-check no-clobber destinations across primary Archive, sibling WAV, Portable, and sidecars when NOT resuming (FR-13)
         if !req.dry_run_no_publish && req.resume_job_id.is_none() {
             for &tn in &selected_tracks {
                 let rel_file = &primary_plan
@@ -430,10 +472,55 @@ impl RipService {
                     return Err(AppError::Publish(PublishError::TargetAlreadyExists(dest)));
                 }
             }
+            for sidecar in ["album.rip.json", "album.rip.txt", "album.cue"] {
+                let sp = archive_album_dir.join(sidecar);
+                if sp.exists() {
+                    return Err(AppError::Publish(PublishError::TargetAlreadyExists(sp)));
+                }
+            }
+            if has_flac && has_wav {
+                let wav_plan = plan_album_paths(&req.naming, &metadata, &selected_tracks, "wav")?;
+                for &tn in &selected_tracks {
+                    let rel_file = &wav_plan
+                        .track_rel_paths
+                        .iter()
+                        .find(|(n, _)| *n == tn)
+                        .unwrap()
+                        .1;
+                    let dest = resolve_safe_destination(
+                        &sibling_wav_root,
+                        &wav_plan.album_rel_dir,
+                        rel_file,
+                    )?;
+                    if dest.exists() {
+                        return Err(AppError::Publish(PublishError::TargetAlreadyExists(dest)));
+                    }
+                }
+            }
+            if req.targets.iter().any(|c| matches!(c, AudioCodec::Mp3(_))) {
+                let mp3_plan = plan_album_paths(&req.naming, &metadata, &selected_tracks, "mp3")?;
+                for &tn in &selected_tracks {
+                    let rel_file = &mp3_plan
+                        .track_rel_paths
+                        .iter()
+                        .find(|(n, _)| *n == tn)
+                        .unwrap()
+                        .1;
+                    let dest = resolve_safe_destination(
+                        &portable_root_resolved,
+                        &mp3_plan.album_rel_dir,
+                        rel_file,
+                    )?;
+                    if dest.exists() {
+                        return Err(AppError::Publish(PublishError::TargetAlreadyExists(dest)));
+                    }
+                }
+            }
         }
 
         let mut any_interrupted = false;
         let mut any_cancelled = false;
+        let job_start_time = std::time::Instant::now();
 
         for &track_num in &selected_tracks {
             let track = layout.track(track_num).unwrap();
@@ -444,14 +531,24 @@ impl RipService {
                 .unwrap()
                 .1;
 
-            // FR-16 Resume: If this track was ALREADY saved and its committed file still matches hash on disk, skip optical re-read!
+            // FR-16 Resume: If this track was ALREADY saved and its committed files still match hash on disk, skip optical re-read!
             if let Some(prev_run) = existing_completed_tracks.get(&track_num)
                 && let Some(prev_arts) = existing_artifacts_by_track.get(&track_num)
             {
-                let mut reconciled_artifacts = Vec::new();
+                let mut reconciled_archive_artifacts = Vec::new();
+                let mut reconciled_wav_artifact: Option<ArtifactManifest> = None;
                 let mut all_reconciled = !prev_arts.is_empty();
+                let wav_album_dir = sibling_wav_root.join(&primary_plan.album_rel_dir);
+
                 for art in prev_arts {
-                    let candidate_path = archive_album_dir.join(&art.relative_path);
+                    let base_dir = if art.root_kind == "wav" {
+                        &wav_album_dir
+                    } else if art.root_kind == "portable" {
+                        continue;
+                    } else {
+                        &archive_album_dir
+                    };
+                    let candidate_path = base_dir.join(&art.relative_path);
                     if candidate_path.exists()
                         && let Some(ref exp_pcm) = art.expected_pcm_sha256
                         && let Ok(ver) =
@@ -461,49 +558,101 @@ impl RipService {
                         let _ = self
                             .journal
                             .mark_artifact_committed(&job_id, track_num, &art.codec);
-                        reconciled_artifacts.push(ArtifactManifest {
+                        let am = ArtifactManifest {
                             relative_path: art.relative_path.clone(),
                             codec: art.codec.clone(),
                             byte_length: ver.byte_length,
                             file_sha256: ver.file_sha256,
                             decoded_pcm_sha256: Some(ver.decoded_pcm_sha256),
                             validation_outcome: FileValidationOutcome::FileChecked,
-                        });
+                        };
+                        if art.root_kind == "wav" {
+                            reconciled_wav_artifact = Some(am);
+                        } else {
+                            reconciled_archive_artifacts.push(am);
+                        }
                     } else {
                         all_reconciled = false;
                     }
                 }
-                if all_reconciled {
+                if all_reconciled && !reconciled_archive_artifacts.is_empty() {
                     let t_meta = metadata.tracks.iter().find(|t| t.number == track_num);
+                    let title = t_meta
+                        .map(|t| t.title.value.clone())
+                        .unwrap_or_else(|| format!("Track {:02}", track_num.get()));
+                    let performer = t_meta
+                        .map(|t| t.artist.value.clone())
+                        .unwrap_or_else(|| metadata.album_artist.value.clone());
                     cue_entries.push(CueTrackEntry {
                         number: track_num,
                         relative_filename: rel_primary_file.to_string_lossy().to_string(),
-                        title: t_meta
-                            .map(|t| t.title.value.clone())
-                            .unwrap_or_else(|| format!("Track {:02}", track_num.get())),
-                        performer: t_meta
-                            .map(|t| t.artist.value.clone())
-                            .unwrap_or_else(|| metadata.album_artist.value.clone()),
+                        title: title.clone(),
+                        performer: performer.clone(),
                         isrc: track.isrc.clone(),
                     });
+                    if let Some(wav_art) = reconciled_wav_artifact {
+                        sibling_wav_album_dir = Some(wav_album_dir);
+                        sibling_wav_cue_entries.push(CueTrackEntry {
+                            number: track_num,
+                            relative_filename: wav_art.relative_path.clone(),
+                            title,
+                            performer,
+                            isrc: track.isrc.clone(),
+                        });
+                        sibling_wav_artifacts.insert(track_num, wav_art);
+                    }
+
+                    // Restore persisted evidence ranges (never fabricate/drop recovery history!)
+                    let persisted_ranges = self
+                        .journal
+                        .get_evidence_ranges(&job_id, track_num)
+                        .unwrap_or_default();
+                    let mut restored_recovered = Vec::new();
+                    let mut restored_unresolved = Vec::new();
+                    for r in persisted_ranges {
+                        if r.outcome == ProblemOutcome::Recovered {
+                            restored_recovered.push(r);
+                        } else {
+                            restored_unresolved.push(r);
+                        }
+                    }
+
+                    // Restore persisted AccurateRip local checksums if available
+                    let restored_ar_local = match (&prev_run.ar_v1_hex, &prev_run.ar_v2_hex) {
+                        (Some(v1s), Some(v2s)) => {
+                            let v1 = u32::from_str_radix(v1s, 16).ok();
+                            let v2 = u32::from_str_radix(v2s, 16).ok();
+                            match (v1, v2) {
+                                (Some(v1), Some(v2)) => Some(AccurateRipChecksums { v1, v2 }),
+                                _ => None,
+                            }
+                        }
+                        _ => None,
+                    };
+
                     track_manifests.push(TrackManifest {
                         number: track_num,
                         start_lba: track.start_lba,
                         end_lba_exclusive: track.end_lba_exclusive,
                         frames: track.frames,
                         pcm_sha256: prev_run.pcm_sha256.clone(),
-                        peak_sample: None,
+                        peak_sample: prev_run.peak_sample,
                         extraction: ExtractionManifest {
                             mode: req.mode,
-                            result: prev_run.result.unwrap_or(ExtractionResult::SecureLocal),
-                            min_independent_reads: 2,
+                            result: prev_run
+                                .result
+                                .unwrap_or(ExtractionResult::RepeatedUnconfirmed),
+                            min_independent_reads: prev_run.min_independent_reads,
                             retries: prev_run.retries,
-                            unresolved: Vec::new(),
-                            recovered: Vec::new(),
-                            test_and_copy_match: None,
+                            unresolved: restored_unresolved,
+                            recovered: restored_recovered,
+                            test_and_copy_match: prev_run.test_and_copy_match,
                         },
-                        accurate_rip: offline_accuraterip_manifest(None, "resumed_from_verified"),
-                        artifacts: reconciled_artifacts,
+                        accurate_rip: offline_accuraterip_manifest(
+                            restored_ar_local,
+                            "resumed_from_verified",
+                        ),
+                        artifacts: reconciled_archive_artifacts,
                     });
                     album_sectors_done += track.sector_count();
                     continue;
@@ -525,25 +674,33 @@ impl RipService {
                 pcm_sha256: None,
                 frames: track.frames,
                 retries: 0,
+                min_independent_reads: 0,
+                peak_sample: None,
+                ar_v1_hex: None,
+                ar_v2_hex: None,
+                test_and_copy_match: None,
             })?;
 
-            let track_start_time = std::time::Instant::now();
             let mut progress_cb = |done: u32, total: u32, attempts: u32, retrying: bool| {
-                let elapsed_ms = track_start_time.elapsed().as_millis() as u64;
+                let elapsed_ms = job_start_time.elapsed().as_millis() as u64;
                 let phase = if retrying {
                     JobPhase::Retrying
                 } else {
                     JobPhase::Reading
                 };
-                let (speed_x, eta_ms) =
-                    rcr_core::compute_speed_and_stable_eta(done, total, elapsed_ms);
+                let album_done = (album_sectors_done + done).min(total_album_sectors);
+                let (speed_x, eta_ms) = rcr_core::compute_speed_and_stable_eta(
+                    album_done,
+                    total_album_sectors,
+                    elapsed_ms,
+                );
                 emit(
                     Some(track_num),
                     EventKind::Progress {
                         phase,
                         track_sectors_done: done,
                         track_sectors_total: total,
-                        album_sectors_done: album_sectors_done + done,
+                        album_sectors_done: album_done,
                         album_sectors_total: total_album_sectors,
                         attempts,
                         speed_x,
@@ -563,10 +720,10 @@ impl RipService {
             )?;
 
             all_warnings.extend(outcome.warnings.clone());
+            let mut combined_ranges = outcome.recovered.clone();
+            combined_ranges.extend(outcome.unresolved.clone());
             self.journal
-                .record_evidence_ranges(&job_id, track_num, &outcome.recovered)?;
-            self.journal
-                .record_evidence_ranges(&job_id, track_num, &outcome.unresolved)?;
+                .record_evidence_ranges(&job_id, track_num, &combined_ranges)?;
 
             if outcome.result == ExtractionResult::Interrupted {
                 any_interrupted = true;
@@ -590,6 +747,11 @@ impl RipService {
                     pcm_sha256: None,
                     frames: track.frames,
                     retries: outcome.retries,
+                    min_independent_reads: outcome.min_independent_reads,
+                    peak_sample: None,
+                    ar_v1_hex: None,
+                    ar_v2_hex: None,
+                    test_and_copy_match: outcome.test_and_copy_match,
                 })?;
 
                 track_manifests.push(TrackManifest {
@@ -624,8 +786,8 @@ impl RipService {
                 continue;
             }
 
-            // Accepted PCM -> write to bounded spool, compute canonical SHA-256 and AccurateRip v1/v2!
-            let pcm_bytes = outcome.pcm_bytes.expect("publishable outcome has PCM");
+            // Accepted PCM -> stream from bounded extractor spool into PcmSpool in 64 KiB chunks (O(1) RAM!),
+            // computing canonical SHA-256, digital peak, and AccurateRip v1/v2 on the fly!
             let spool_path = staging_dir
                 .path()
                 .join(format!("track-{:02}.pcm", track_num.get()));
@@ -635,7 +797,9 @@ impl RipService {
                 track.is_first_audio,
                 track.is_last_audio,
             )?;
-            spool.write_pcm_bytes(&pcm_bytes)?;
+            outcome.stream_pcm_chunks::<AudioError, _>(64 * 1024, |chunk| {
+                spool.write_pcm_bytes(chunk)
+            })?;
             let (pcm_sha256, ar_local) = spool.finalize()?;
 
             let ar_manifest: AccurateRipManifest =
@@ -740,11 +904,19 @@ impl RipService {
                                 rel_file,
                             )?;
 
+                            // Recheck destination capacity right before publishing each track (ADR-08 §1)
+                            preflight_capacity_for_paths(
+                                &[target_root.as_path()],
+                                verified.byte_length,
+                                req.simulated_free_bytes,
+                            )?;
+
                             // Persist intent BEFORE atomic no-clobber commit (ADR-08 §2)
                             self.journal.record_artifact_intent(&ArtifactIntentRecord {
                                 job_id: job_id.clone(),
                                 track_number: track_num,
                                 codec: codec.name().into(),
+                                root_kind: if use_sibling_wav { "wav" } else { "archive" }.into(),
                                 relative_path: rel_file.to_string_lossy().to_string(),
                                 expected_file_sha256: verified.file_sha256.clone(),
                                 expected_pcm_sha256: Some(verified.decoded_pcm_sha256.clone()),
@@ -864,6 +1036,23 @@ impl RipService {
                 isrc: track.isrc.clone(),
             });
 
+            for cyc in &outcome.cycle_summaries {
+                self.journal.upsert_track_run(&TrackRunRecord {
+                    job_id: job_id.clone(),
+                    track_number: track_num,
+                    cycle: cyc.cycle,
+                    phase: JobPhase::Saved,
+                    result: Some(cyc.result),
+                    pcm_sha256: cyc.pcm_sha256.clone(),
+                    frames: track.frames,
+                    retries: cyc.retries,
+                    min_independent_reads: cyc.min_independent_reads,
+                    peak_sample: Some(spool.peak_sample()),
+                    ar_v1_hex: Some(ar_local.v1_hex()),
+                    ar_v2_hex: Some(ar_local.v2_hex()),
+                    test_and_copy_match: outcome.test_and_copy_match,
+                })?;
+            }
             self.journal.upsert_track_run(&TrackRunRecord {
                 job_id: job_id.clone(),
                 track_number: track_num,
@@ -873,6 +1062,11 @@ impl RipService {
                 pcm_sha256: Some(pcm_sha256.clone()),
                 frames: track.frames,
                 retries: outcome.retries,
+                min_independent_reads: outcome.min_independent_reads,
+                peak_sample: Some(spool.peak_sample()),
+                ar_v1_hex: Some(ar_local.v1_hex()),
+                ar_v2_hex: Some(ar_local.v2_hex()),
+                test_and_copy_match: outcome.test_and_copy_match,
             })?;
 
             track_manifests.push(TrackManifest {
@@ -983,16 +1177,19 @@ impl RipService {
 
         if !req.dry_run_no_publish && !any_cancelled {
             std::fs::create_dir_all(&archive_album_dir)?;
+            let is_resuming = req.resume_job_id.is_some();
+            let archive_job_owned =
+                verify_job_owns_directory(&archive_album_dir, &job_id, is_resuming)?;
 
             // Optional cover sidecar (FR-12)
             if let Some(ref cover) = metadata.cover_art {
-                let ext = if cover.mime_type == "image/png" {
-                    "png"
-                } else {
-                    "jpg"
+                let ext = match cover.mime_type.as_str() {
+                    "image/png" => "png",
+                    "image/webp" => "webp",
+                    _ => "jpg",
                 };
                 let cover_dest = archive_album_dir.join(format!("cover.{ext}"));
-                let _ = publish_bytes_no_clobber(&cover.data, &cover_dest, true);
+                let _ = publish_bytes_no_clobber(&cover.data, &cover_dest, archive_job_owned);
             }
 
             // FR-14: Emit per-disc CUE ONLY for a complete lossless set!
@@ -1002,14 +1199,14 @@ impl RipService {
                     generate_per_file_cue(&metadata, &mb_disc_id, &cue_entries, true)
             {
                 let cp = archive_album_dir.join("album.cue");
-                publish_bytes_no_clobber(cue_text.as_bytes(), &cp, true)?;
+                publish_bytes_no_clobber(cue_text.as_bytes(), &cp, archive_job_owned)?;
                 cue_path = Some(cp);
             }
 
             // Human-readable report (`album.rip.txt`)
             let report_text = render_text_report(&manifest);
             let rp = archive_album_dir.join("album.rip.txt");
-            publish_bytes_no_clobber(report_text.as_bytes(), &rp, true)?;
+            publish_bytes_no_clobber(report_text.as_bytes(), &rp, archive_job_owned)?;
             report_path = Some(rp);
 
             // Authoritative Manifest v1 (`album.rip.json`) published LAST (ADR-08 §3)!
@@ -1022,6 +1219,7 @@ impl RipService {
                 && !sibling_wav_artifacts.is_empty()
             {
                 std::fs::create_dir_all(wdir)?;
+                let wav_job_owned = verify_job_owns_directory(wdir, &job_id, is_resuming)?;
                 let mut wav_manifest = manifest.clone();
                 wav_manifest.settings.requested_targets = vec!["wav".into()];
                 for tm in &mut wav_manifest.tracks {
@@ -1043,10 +1241,18 @@ impl RipService {
                         true,
                     )
                 {
-                    publish_bytes_no_clobber(wcue.as_bytes(), &wdir.join("album.cue"), true)?;
+                    publish_bytes_no_clobber(
+                        wcue.as_bytes(),
+                        &wdir.join("album.cue"),
+                        wav_job_owned,
+                    )?;
                 }
                 let wreport = render_text_report(&wav_manifest);
-                publish_bytes_no_clobber(wreport.as_bytes(), &wdir.join("album.rip.txt"), true)?;
+                publish_bytes_no_clobber(
+                    wreport.as_bytes(),
+                    &wdir.join("album.rip.txt"),
+                    wav_job_owned,
+                )?;
                 publish_manifest_snapshot(
                     &wav_manifest,
                     &wdir.join("album.rip.json"),
@@ -1067,7 +1273,17 @@ impl RipService {
                     "artifacts": portable_artifacts,
                 });
                 if let Ok(bytes) = serde_json::to_vec_pretty(&pmanifest) {
-                    let _ = publish_bytes_no_clobber(&bytes, &pdir.join("portable.rip.json"), true);
+                    let ppath = pdir.join("portable.rip.json");
+                    let allow_replace_portable = if ppath.exists() {
+                        std::fs::read_to_string(&ppath)
+                            .ok()
+                            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                            .and_then(|v| v.get("sourceJobId")?.as_str().map(|id| id == job_id))
+                            .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    let _ = publish_bytes_no_clobber(&bytes, &ppath, allow_replace_portable);
                 }
             }
         }
@@ -1198,8 +1414,20 @@ impl RipService {
             .ok_or_else(|| AppError::InvalidSelection("manifest has no parent".into()))?;
 
         let mut produced = Vec::new();
+        let mut portable_artifacts: Vec<serde_json::Value> = Vec::new();
         let staging = tempfile::tempdir()?;
-        let track_total = manifest.disc.raw_toc.tracks.len() as u8;
+        let audio_track_total = manifest
+            .disc
+            .raw_toc
+            .tracks
+            .iter()
+            .filter(|t| t.kind == rcr_core::TrackKind::Audio)
+            .count()
+            .max(manifest.tracks.len()) as u8;
+
+        // Preserve album directory hierarchy under portable_root (e.g., `<Artist>/<Year - Album>`) when available!
+        let mut portable_album_dir = portable_root.to_path_buf();
+        let mut computed_album_dir = false;
 
         for track in &manifest.tracks {
             let lossless = track
@@ -1225,15 +1453,40 @@ impl RipService {
             verify_lossless_against_source(&src_path, expected_pcm, track.frames)?;
 
             let tags = if let Some(m) = metadata {
-                TrackTags::from_metadata(m, track.number, track_total)
+                TrackTags::from_metadata(m, track.number, audio_track_total)
             } else {
-                TrackTags {
-                    track_number: track.number.get(),
-                    track_total,
-                    title: format!("Track {:02}", track.number.get()),
-                    ..TrackTags::default()
-                }
+                read_tags_from_lossless(&src_path, track.number.get(), audio_track_total)
             };
+
+            if !computed_album_dir {
+                computed_album_dir = true;
+                if let Some(m) = metadata {
+                    let tnums: Vec<TrackNumber> =
+                        manifest.tracks.iter().map(|t| t.number).collect();
+                    if let Ok(plan) = plan_album_paths(&NamingTemplate::default(), m, &tnums, "mp3")
+                    {
+                        portable_album_dir = portable_root.join(&plan.album_rel_dir);
+                    }
+                } else if !tags.album_artist.trim().is_empty() && !tags.album.trim().is_empty() {
+                    let artist_seg = rcr_core::sanitize_path_component(&tags.album_artist);
+                    let year_prefix = if tags.date.len() >= 4
+                        && tags.date[..4].chars().all(|c| c.is_ascii_digit())
+                    {
+                        format!("{} - ", &tags.date[..4])
+                    } else {
+                        String::new()
+                    };
+                    let album_seg =
+                        rcr_core::sanitize_path_component(&format!("{year_prefix}{}", tags.album));
+                    portable_album_dir = portable_root.join(artist_seg).join(album_seg);
+                    if tags.disc_total > 1 {
+                        portable_album_dir =
+                            portable_album_dir.join(format!("Disc {:02}", tags.disc_number.max(1)));
+                    }
+                } else if let Some(name) = album_dir.file_name() {
+                    portable_album_dir = portable_root.join(name);
+                }
+            }
 
             let rel_mp3 = Path::new(&art.relative_path).with_extension("mp3");
             let staged_mp3 = staging
@@ -1243,10 +1496,11 @@ impl RipService {
                 Box::new(Mp3Encoder::create(&staged_mp3, preset, tags)?);
             stream_decode_lossless_frames(&src_path, |chunk| enc.write_frames(chunk))?;
             let staged = enc.finish()?;
-            verify_mp3_derivative(&staged.path, track.frames)?;
+            let (mp3_sha, mp3_len, decoded_frames) =
+                verify_mp3_derivative(&staged.path, track.frames)?;
 
-            std::fs::create_dir_all(portable_root)?;
-            let dest = portable_root.join(&rel_mp3);
+            std::fs::create_dir_all(&portable_album_dir)?;
+            let dest = portable_album_dir.join(&rel_mp3);
             publish_file_no_clobber(
                 &staged.path,
                 &dest,
@@ -1254,7 +1508,32 @@ impl RipService {
                 false,
                 FailPoint::None,
             )?;
+            portable_artifacts.push(serde_json::json!({
+                "trackNumber": track.number.get(),
+                "preset": preset.label(),
+                "relativePath": rel_mp3.to_string_lossy().to_string(),
+                "fileSha256": mp3_sha,
+                "byteLength": mp3_len,
+                "decodedFrames": decoded_frames,
+                "bitExact": false,
+            }));
             produced.push(dest);
+        }
+
+        // Emit separate derivative manifest linking back to sourceJobId (PRD §6)
+        if !portable_artifacts.is_empty() {
+            let pmanifest = serde_json::json!({
+                "schemaVersion": "1.0",
+                "sourceJobId": manifest.job_id,
+                "createdUtc": Utc::now().to_rfc3339(),
+                "musicBrainzDiscId": manifest.disc.music_brainz_disc_id,
+                "releaseMbid": manifest.disc.release_mbid,
+                "artifacts": portable_artifacts,
+            });
+            if let Ok(bytes) = serde_json::to_vec_pretty(&pmanifest) {
+                let ppath = portable_album_dir.join("portable.rip.json");
+                let _ = publish_bytes_no_clobber(&bytes, &ppath, false);
+            }
         }
 
         Ok(produced)
@@ -1334,19 +1613,26 @@ fn compute_disc_pcm_anchor(
     Ok(sha256_hex(&samples))
 }
 
-/// Export a privacy-sanitized diagnostic bundle stripping absolute home paths and serial numbers (PRD §7 Privacy).
+/// Export a privacy-sanitized diagnostic bundle stripping absolute Unix/Windows home paths and serial numbers (PRD §7 Privacy).
 pub fn export_sanitized_diagnostics(manifest: &RipManifestV1) -> String {
     let report = render_text_report(manifest);
+    sanitize_diagnostic_text(&report)
+}
+
+/// Sanitize arbitrary diagnostic text by stripping HOME/USERPROFILE, `/Users/<user>`, `/home/<user>`,
+/// Windows `<Drive>:\Users\<user>`, and serial number patterns (PRD §7 Privacy).
+pub fn sanitize_diagnostic_text(input: &str) -> String {
     let home = std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_default();
     let mut sanitized = if !home.is_empty() {
-        report.replace(&home, "<HOME>")
+        input.replace(&home, "<HOME>")
     } else {
-        report
+        input.to_string()
     };
-    // Ensure no accidental absolute /Users/ or C:\Users\ leaks remain
     sanitized = redact_user_paths(&sanitized);
+    sanitized = redact_windows_user_paths(&sanitized);
+    sanitized = redact_serial_numbers(&sanitized);
     sanitized
 }
 
@@ -1357,7 +1643,6 @@ fn redact_user_paths(input: &str) -> String {
         out.push_str(&rest[..pos]);
         out.push_str("<HOME>");
         let after = &rest[pos..];
-        // Skip /Users/<username> or /home/<username>
         let mut slashes = 0;
         let mut skip = after.len();
         for (i, ch) in after.char_indices() {
@@ -1376,4 +1661,76 @@ fn redact_user_paths(input: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+fn redact_windows_user_paths(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        // Match `<DriveLetter>:\Users\<username>` (case-insensitive)
+        if i + 9 <= bytes.len()
+            && bytes[i].is_ascii_alphabetic()
+            && bytes[i + 1] == b':'
+            && bytes[i + 2] == b'\\'
+            && input[i + 3..].len() >= 6
+            && input[i + 3..i + 9].eq_ignore_ascii_case("users\\")
+        {
+            out.push_str("<HOME>");
+            i += 9;
+            // Skip `<username>` up to next backslash or whitespace
+            while i < bytes.len() && bytes[i] != b'\\' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn redact_serial_numbers(input: &str) -> String {
+    let mut lines = Vec::new();
+    for line in input.lines() {
+        let lower = line.to_ascii_lowercase();
+        let mut redacted_line = line.to_string();
+        for marker in [
+            "serial:",
+            "serial=",
+            "serial_number:",
+            "serial_number=",
+            "s/n:",
+            "s/n=",
+        ] {
+            if let Some(pos) = lower.find(marker) {
+                let prefix_end = pos + marker.len();
+                let mut val_start = prefix_end;
+                let lb = redacted_line.as_bytes();
+                while val_start < lb.len() && lb[val_start] == b' ' {
+                    val_start += 1;
+                }
+                let mut val_end = val_start;
+                while val_end < lb.len()
+                    && !lb[val_end].is_ascii_whitespace()
+                    && lb[val_end] != b','
+                    && lb[val_end] != b')'
+                    && lb[val_end] != b';'
+                {
+                    val_end += 1;
+                }
+                if val_end > val_start {
+                    redacted_line.replace_range(val_start..val_end, "<REDACTED_SERIAL>");
+                }
+                break;
+            }
+        }
+        lines.push(redacted_line);
+    }
+    let mut joined = lines.join("\n");
+    if input.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
 }

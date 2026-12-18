@@ -33,7 +33,8 @@ pub use replaygain::{
 };
 pub use spool::{AudioError, PcmSpool};
 pub use verify::{
-    DecodedVerification, decode_and_hash_lossless, recheck_lossless_artifact,
-    stream_decode_lossless_frames, verify_lossless_against_source, verify_mp3_derivative,
+    DecodedVerification, decode_and_hash_lossless, read_tags_from_lossless,
+    recheck_lossless_artifact, stream_decode_lossless_frames, verify_lossless_against_source,
+    verify_mp3_derivative,
 };
 pub use wav::WavEncoder;

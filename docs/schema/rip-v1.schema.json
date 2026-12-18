@@ -13,6 +13,7 @@
     "settings",
     "selection",
     "complete",
+    "completeLosslessArchive",
     "tracks",
     "warnings"
   ],
@@ -44,7 +45,17 @@
     },
     "drive": {
       "type": "object",
-      "required": ["vendor", "model", "firmware", "transport", "offsetFrames", "offsetSource", "qualifiedForSecure"],
+      "required": [
+        "vendor",
+        "model",
+        "firmware",
+        "transport",
+        "offsetFrames",
+        "offsetUnits",
+        "offsetSource",
+        "cachePolicy",
+        "qualifiedForSecure"
+      ],
       "properties": {
         "vendor": { "type": "string" },
         "model": { "type": "string" },
@@ -62,7 +73,7 @@
       "type": "object",
       "required": ["rawToc", "audioLeadOutLba", "musicBrainzDiscId"],
       "properties": {
-        "rawToc": { "type": "object" },
+        "rawToc": { "$ref": "#/$defs/rawToc" },
         "audioLeadOutLba": { "type": "integer", "minimum": 0 },
         "musicBrainzDiscId": { "type": "string" },
         "accurateRipDiscId": { "type": ["string", "null"] },
@@ -74,7 +85,7 @@
     },
     "settings": {
       "type": "object",
-      "required": ["mode", "requestedTargets"],
+      "required": ["mode", "requestedTargets", "offline"],
       "properties": {
         "mode": { "type": "string", "enum": ["secure", "burst", "test_and_copy"] },
         "requestedTargets": {
@@ -112,6 +123,7 @@
           "endLbaExclusive": { "type": "integer" },
           "frames": { "type": "integer", "minimum": 0 },
           "pcmSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
+          "peakSample": { "type": ["integer", "null"], "minimum": 0, "maximum": 32768 },
           "extraction": {
             "type": "object",
             "required": ["mode", "result", "minIndependentReads", "retries", "unresolved", "recovered"],
@@ -138,7 +150,8 @@
               "recovered": {
                 "type": "array",
                 "items": { "$ref": "#/$defs/problemRange" }
-              }
+              },
+              "testAndCopyMatch": { "type": ["boolean", "null"] }
             }
           },
           "accurateRip": {
@@ -168,17 +181,57 @@
     },
     "reverifications": {
       "type": "array",
-      "items": { "type": "object" }
+      "items": { "$ref": "#/$defs/reverificationRecord" }
     }
   },
   "$defs": {
+    "rawToc": {
+      "type": "object",
+      "required": ["firstTrack", "lastTrack", "leadOutLba", "tracks"],
+      "properties": {
+        "firstTrack": { "type": "integer", "minimum": 1, "maximum": 99 },
+        "lastTrack": { "type": "integer", "minimum": 1, "maximum": 99 },
+        "leadOutLba": { "type": "integer", "minimum": 0 },
+        "audioSessionLeadOutLba": { "type": ["integer", "null"], "minimum": 0 },
+        "mediaCatalogNumber": { "type": ["string", "null"] },
+        "tracks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["number", "startLba", "kind"],
+            "properties": {
+              "number": { "type": "integer", "minimum": 1, "maximum": 99 },
+              "startLba": { "type": "integer" },
+              "kind": { "type": "string", "enum": ["audio", "data"] },
+              "session": { "type": "integer", "minimum": 1 },
+              "isrc": { "type": ["string", "null"] }
+            }
+          }
+        }
+      }
+    },
     "problemRange": {
       "type": "object",
       "required": ["startLba", "endLbaExclusive", "cause", "attempts", "outcome"],
       "properties": {
         "startLba": { "type": "integer" },
         "endLbaExclusive": { "type": "integer" },
-        "cause": { "type": "string" },
+        "cause": {
+          "type": "string",
+          "enum": [
+            "read_mismatch",
+            "c2_alert",
+            "read_failure",
+            "short_transfer",
+            "overlap_mismatch",
+            "unavailable_edge",
+            "cache_unconfirmed",
+            "hidden_retries",
+            "budget_exhausted",
+            "media_changed",
+            "test_and_copy_mismatch"
+          ]
+        },
         "attempts": { "type": "integer", "minimum": 0 },
         "outcome": { "type": "string", "enum": ["recovered", "unresolved"] }
       }
@@ -193,6 +246,32 @@
         "fileSha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
         "decodedPcmSha256": { "type": ["string", "null"], "pattern": "^[0-9a-f]{64}$" },
         "validationOutcome": { "type": "string", "enum": ["file_checked", "file_failed"] }
+      }
+    },
+    "reverificationRecord": {
+      "type": "object",
+      "required": ["checkedUtc", "allPassed", "entries"],
+      "properties": {
+        "checkedUtc": { "type": "string", "format": "date-time" },
+        "allPassed": { "type": "boolean" },
+        "entries": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["trackNumber", "relativePath", "status"],
+            "properties": {
+              "trackNumber": { "type": "integer", "minimum": 1, "maximum": 99 },
+              "relativePath": { "type": "string" },
+              "status": {
+                "type": "string",
+                "enum": ["verified", "retagged", "corrupted", "missing"]
+              },
+              "observedFileSha256": { "type": ["string", "null"] },
+              "observedPcmSha256": { "type": ["string", "null"] },
+              "detail": { "type": "string" }
+            }
+          }
+        }
       }
     }
   }

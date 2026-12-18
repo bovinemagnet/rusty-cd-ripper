@@ -192,18 +192,29 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Persist signed offset calibration or manual declaration for a drive profile (FR-03).
+    /// Persist signed offset calibration (verified via `--reference-pcm`) or manual declaration for a drive profile (FR-03).
     Calibrate {
         #[arg(long)]
         drive: String,
         #[arg(long)]
         fixture: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
-        offset: i32,
+        offset: Option<i32>,
+        #[arg(long)]
+        reference_pcm: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "manual")]
         source: OffsetSourceArg,
         #[arg(long)]
         db: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Eject the media tray of an optical drive (FR-01).
+    Eject {
+        #[arg(long)]
+        drive: String,
+        #[arg(long)]
+        fixture: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -520,11 +531,12 @@ fn run(cli: Cli) -> u8 {
             drive,
             fixture,
             offset,
+            reference_pcm,
             source,
             db,
             json,
         } => {
-            let drv = match open_drive(&drive, fixture.as_ref()) {
+            let mut drv = match open_drive(&drive, fixture.as_ref()) {
                 Ok(d) => d,
                 Err((code, msg)) => {
                     eprintln!("error: {msg}");
@@ -533,11 +545,97 @@ fn run(cli: Cli) -> u8 {
             };
             let mut profile = drv.profile();
             let src: OffsetSource = source.into();
-            profile.offset = OffsetCorrection::Known {
-                frames: offset,
-                source: src,
-                calibrated_utc: Some(Utc::now()),
-            };
+
+            if let Some(ref ref_path) = reference_pcm {
+                let mut ref_frames: Vec<[i16; 2]> = Vec::new();
+                let ext = ref_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "flac" || ext == "wav" {
+                    if let Err(e) = rcr_audio::stream_decode_lossless_frames(ref_path, |chunk| {
+                        ref_frames.extend_from_slice(chunk);
+                        Ok(())
+                    }) {
+                        eprintln!(
+                            "error: failed to decode reference audio {}: {e}",
+                            ref_path.display()
+                        );
+                        return EXIT_IO_FAILURE;
+                    }
+                } else {
+                    let ref_bytes = match std::fs::read(ref_path) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            eprintln!(
+                                "error: failed to read reference PCM {}: {e}",
+                                ref_path.display()
+                            );
+                            return EXIT_IO_FAILURE;
+                        }
+                    };
+                    match rcr_core::le_bytes_to_frames(&ref_bytes) {
+                        Ok(f) => ref_frames = f,
+                        Err(e) => {
+                            eprintln!(
+                                "error: reference PCM must be 4-byte aligned stereo 16-bit LE: {e}"
+                            );
+                            return EXIT_INVALID_OR_UNSUPPORTED;
+                        }
+                    }
+                }
+                let snap = match drv.inspect() {
+                    Ok(s) => s,
+                    Err(e) => return map_drive_error(e),
+                };
+                let Some(t1) = snap.layout.audio_tracks.first() else {
+                    eprintln!("error: disc has no audio tracks");
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                };
+                // Pick an interior anchor sector safely away from edges (+/- 2 sectors margin)
+                let anchor_lba = rcr_core::Lba(
+                    t1.start_lba.0
+                        + (t1.sector_count() as i32 / 2)
+                            .max(2)
+                            .min(t1.sector_count().saturating_sub(2) as i32),
+                );
+                match rcr_drive::calibrate_offset_against_reference(
+                    drv.as_mut(),
+                    anchor_lba,
+                    &ref_frames,
+                    t1.start_lba,
+                    600,
+                ) {
+                    Ok(Some(measured)) => {
+                        profile.offset = measured;
+                    }
+                    Ok(None) => {
+                        eprintln!(
+                            "error: no unique exact offset match found against reference (silence, repeating pattern, or different pressing)"
+                        );
+                        return EXIT_INTEGRITY_OR_REFERENCE_CONFLICT;
+                    }
+                    Err(e) => return map_drive_error(e),
+                }
+            } else {
+                // FR-03: Never allow unverified self-declaration of Calibrated or MeasuredZero!
+                if matches!(src, OffsetSource::Calibrated | OffsetSource::MeasuredZero) {
+                    eprintln!(
+                        "error: --source calibrated/measured-zero requires --reference-pcm verification (use --source manual for unverified manual declarations)"
+                    );
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                }
+                let Some(off) = offset else {
+                    eprintln!("error: --offset is required unless --reference-pcm is provided");
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                };
+                profile.offset = OffsetCorrection::Known {
+                    frames: off,
+                    source: src,
+                    calibrated_utc: Some(Utc::now()),
+                };
+            }
             profile.evidence_date_utc = Some(Utc::now());
             let journal = match Journal::open(&db) {
                 Ok(j) => j,
@@ -556,12 +654,44 @@ fn run(cli: Cli) -> u8 {
                 println!(
                     "Saved profile {} (offset={:+} frames, source={:?}, qualified_for_secure={})",
                     profile.key.canonical_id(),
-                    offset,
+                    profile.offset.effective_frames(),
                     profile.offset.source(),
                     profile.qualified_for_secure()
                 );
             }
             EXIT_OK
+        }
+
+        Commands::Eject {
+            drive,
+            fixture,
+            json,
+        } => {
+            let mut drv = match open_drive(&drive, fixture.as_ref()) {
+                Ok(d) => d,
+                Err((code, msg)) => {
+                    eprintln!("error: {msg}");
+                    return code;
+                }
+            };
+            match drv.eject() {
+                Ok(()) => {
+                    if json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "drive": drive,
+                                "ejected": true,
+                            }))
+                            .unwrap()
+                        );
+                    } else {
+                        println!("Ejected {drive}");
+                    }
+                    EXIT_OK
+                }
+                Err(e) => map_drive_error(e),
+            }
         }
 
         Commands::Lookup {
@@ -852,13 +982,22 @@ fn run(cli: Cli) -> u8 {
                     let cache = cache_db.as_ref().and_then(|p| ProviderCache::open(p).ok());
                     if let Ok(client) = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, offline) {
                         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-                        if let Ok(outcome) =
-                            rt.block_on(client.lookup_disc(&snap.layout, cache.as_ref()))
-                            && let Some(found) = outcome
-                                .candidates
-                                .iter()
-                                .find(|c| c.release_mbid == *target_mbid)
-                        {
+                        let matched_from_disc = rt
+                            .block_on(client.lookup_disc(&snap.layout, cache.as_ref()))
+                            .ok()
+                            .and_then(|outcome| {
+                                outcome
+                                    .candidates
+                                    .into_iter()
+                                    .find(|c| c.release_mbid == *target_mbid)
+                            });
+                        if let Some(found) = matched_from_disc {
+                            meta.apply_candidate_preserving_locks(&found.metadata);
+                        } else if let Ok(Some(found)) = rt.block_on(client.lookup_release_by_mbid(
+                            target_mbid,
+                            &snap.layout,
+                            cache.as_ref(),
+                        )) {
                             meta.apply_candidate_preserving_locks(&found.metadata);
                         }
                     }
@@ -1023,6 +1162,10 @@ fn run(cli: Cli) -> u8 {
                         return EXIT_INVALID_OR_UNSUPPORTED;
                     }
                 };
+                if let Err(e) = parsed.validate() {
+                    eprintln!("error: manifest validation failed: {e}");
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                }
                 let Some(src_dir) = manifest.parent() else {
                     eprintln!("error: manifest has no parent directory");
                     return EXIT_IO_FAILURE;
@@ -1040,6 +1183,17 @@ fn run(cli: Cli) -> u8 {
                         continue;
                     };
                     let src = src_dir.join(&art.relative_path);
+                    // Verify lossless archive integrity BEFORE transcoding derivative!
+                    if let Some(ref exp_pcm) = art.decoded_pcm_sha256
+                        && let Err(e) =
+                            rcr_audio::verify_lossless_against_source(&src, exp_pcm, t.frames)
+                    {
+                        eprintln!(
+                            "error: source lossless integrity check failed for {}: {e}",
+                            art.relative_path
+                        );
+                        return EXIT_INTEGRITY_OR_REFERENCE_CONFLICT;
+                    }
                     let dest_rel =
                         PathBuf::from(&art.relative_path).with_extension(dfmt.extension());
                     let dest = output.join(dest_rel);
@@ -1188,6 +1342,10 @@ fn run(cli: Cli) -> u8 {
                 eprintln!("error: manifest validation failed: {e}");
                 return EXIT_INVALID_OR_UNSUPPORTED;
             }
+            if let Err(e) = parsed.validate() {
+                eprintln!("error: manifest validation failed: {e}");
+                return EXIT_INVALID_OR_UNSUPPORTED;
+            }
             let exported = to_mymediascanner_export(&parsed);
             if json {
                 println!("{}", serde_json::to_string_pretty(&exported).unwrap());
@@ -1242,6 +1400,10 @@ fn run(cli: Cli) -> u8 {
                     return EXIT_INVALID_OR_UNSUPPORTED;
                 }
             };
+            if let Err(e) = parsed.validate() {
+                eprintln!("error: manifest validation failed: {e}");
+                return EXIT_INVALID_OR_UNSUPPORTED;
+            }
             let Some(dir) = manifest.parent() else {
                 eprintln!("error: manifest has no parent directory");
                 return EXIT_IO_FAILURE;
@@ -1360,6 +1522,7 @@ fn execute_rip(
     };
     let service = RipService::new(journal);
     let control = ExtractionControl::default();
+    install_sigint_cancel_hook(&control);
 
     let mut ev_cb = |ev: &rcr_core::JobEvent| {
         if events && let Ok(line) = serde_json::to_string(ev) {
@@ -1496,5 +1659,42 @@ fn map_app_error(err: AppError) -> u8 {
         | AppError::Audio(rcr_audio::AudioError::FormatMismatch(_))
         | AppError::Manifest(_) => EXIT_INTEGRITY_OR_REFERENCE_CONFLICT,
         _ => EXIT_IO_FAILURE,
+    }
+}
+
+#[cfg(unix)]
+static SIGINT_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_sigint(_sig: libc::c_int) {
+    SIGINT_RECEIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Wire SIGINT (Ctrl-C) into `ExtractionControl::cancel` so `rcr rip` finalizes the SQLite journal
+/// cleanly and exits with `EXIT_CANCELLED` (6) per Architecture §4 / FR-17.
+fn install_sigint_cancel_hook(control: &ExtractionControl) {
+    #[cfg(unix)]
+    {
+        SIGINT_RECEIVED.store(false, std::sync::atomic::Ordering::SeqCst);
+        unsafe {
+            libc::signal(
+                libc::SIGINT,
+                handle_sigint as *const () as libc::sighandler_t,
+            );
+        }
+        let cancel_flag = control.cancel.clone();
+        std::thread::spawn(move || {
+            while !cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                if SIGINT_RECEIVED.load(std::sync::atomic::Ordering::SeqCst) {
+                    cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+        });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = control;
     }
 }

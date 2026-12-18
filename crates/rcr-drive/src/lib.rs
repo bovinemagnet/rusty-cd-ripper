@@ -9,7 +9,9 @@ pub mod probe;
 pub mod simulator;
 pub mod windows;
 
-pub use extractor::{ExtractError, ExtractionControl, TrackExtractionOutcome, TrackExtractor};
+pub use extractor::{
+    CycleSummary, ExtractError, ExtractionControl, TrackExtractionOutcome, TrackExtractor,
+};
 pub use platform::{
     DiscoveredDrive, ScsiSense, UnqualifiedSystemDrive, build_mmc_read_cd_cdb,
     build_mmc_read_cdtext_cdb, build_mmc_read_toc_cdb, discover_system_drives, open_system_drive,

@@ -1,6 +1,7 @@
 use crate::encoder::hash_file_sha256;
 use crate::spool::AudioError;
 use serde::{Deserialize, Serialize};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -57,11 +58,32 @@ pub fn transcode_lossless_derivative(
             "ffmpeg binary not available on PATH for ALAC/Opus derivative encoding".into(),
         ));
     }
+    if dest_path.exists() {
+        return Err(AudioError::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to overwrite existing derivative file: {}",
+                dest_path.display()
+            ),
+        )));
+    }
     if let Some(parent) = dest_path.parent() {
         std::fs::create_dir_all(parent)?;
     }
 
-    let tmp_path = dest_path.with_extension(format!("tmp.{}", format.extension()));
+    let tmp_name = format!(
+        ".rcr-tmp-{}-{}",
+        std::process::id(),
+        dest_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("derivative")
+    );
+    let tmp_path = dest_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name)
+        .with_extension(format!("tmp.{}", format.extension()));
     let mut cmd = Command::new("ffmpeg");
     cmd.args(["-v", "error", "-y", "-i"])
         .arg(source_lossless)
@@ -110,7 +132,31 @@ pub fn transcode_lossless_derivative(
         )));
     }
 
-    std::fs::rename(&tmp_path, dest_path)?;
+    // Strict no-clobber commit via hard_link (never silently overwrite an existing derivative!)
+    match std::fs::hard_link(&tmp_path, dest_path) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(AudioError::Io(e));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            let mut src = std::fs::File::open(&tmp_path)?;
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dest_path)?;
+            std::io::copy(&mut src, &mut out)?;
+            out.flush()?;
+            out.sync_all()?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(AudioError::Io(e));
+        }
+    }
     let (file_sha256, byte_length) = hash_file_sha256(dest_path)?;
     Ok(DerivativeOutput {
         path: dest_path.to_path_buf(),

@@ -470,3 +470,124 @@ fn pre_emphasis_htoa_sibling_wav_portable_manifest_and_mp3_failure_isolation() {
         assert_eq!(pjson["artifacts"].as_array().unwrap().len(), 2);
     }
 }
+
+#[test]
+fn real_os_disk_space_preflight_and_resume_preserves_evidence_and_dual_wav() {
+    use rcr_app::{preflight_capacity_for_paths, query_available_space_bytes};
+    use rcr_core::{ExtractionMode, ExtractionResult, Lba};
+    use rcr_drive::{FaultKind, ScriptedFault};
+
+    // 1. Real OS disk space query on a non-existent child path resolves ancestor and rejects impossible requirement!
+    let dir = tempdir().unwrap();
+    let future_child = dir.path().join("deep/nonexistent/Archive");
+    let avail = query_available_space_bytes(&future_child).expect("statvfs should succeed");
+    assert!(avail > 0);
+    let err = preflight_capacity_for_paths(&[future_child.as_path()], u64::MAX, None).unwrap_err();
+    assert!(matches!(err, PublishError::InsufficientSpace { .. }));
+
+    // 2. Burst mode + dual FLAC/WAV interrupted at BeforeManifestPublish -> resume MUST preserve:
+    //    - exact min_independent_reads == 0 (NEVER fabricated `2`!)
+    //    - exact Burst result
+    //    - exact peak_sample and AccurateRip v1/v2 checksums
+    //    - sibling WAV reconciliation without clobbering!
+    let archive_root = dir.path().join("Archive");
+    let wav_root = dir.path().join("WAV");
+    let db_path = dir.path().join("journal.sqlite");
+    let svc = RipService::new(Journal::open(&db_path).unwrap());
+    let mut drive = SimulatedDrive::from_fixture("sim-burst-dual", FixtureConfig::default());
+
+    let mut req = RipRequest::default_secure_flac(archive_root.clone());
+    req.mode = ExtractionMode::Burst;
+    req.targets = vec![AudioCodec::Flac, AudioCodec::Wav];
+    req.wav_root = Some(wav_root.clone());
+    req.fail_point = FailPoint::BeforeManifestPublish;
+
+    let first_err = svc.run_rip(&mut drive, &req, &ExtractionControl::default(), None);
+    assert!(first_err.is_err());
+    let job_id = svc.journal().list_jobs().unwrap()[0].job_id.clone();
+
+    req.resume_job_id = Some(job_id);
+    req.fail_point = FailPoint::None;
+    let resumed = svc
+        .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+        .unwrap();
+    assert!(resumed.manifest.complete);
+    assert!(
+        !resumed.manifest.complete_lossless_archive,
+        "Burst mode must remain complete_lossless_archive = false after resume!"
+    );
+    for t in &resumed.manifest.tracks {
+        assert_eq!(t.extraction.result, ExtractionResult::Burst);
+        assert_eq!(
+            t.extraction.min_independent_reads, 0,
+            "resume must NEVER fabricate min_independent_reads = 2 for Burst!"
+        );
+        assert!(t.peak_sample.is_some());
+        assert!(t.accurate_rip.v1.is_some());
+        assert!(t.accurate_rip.v2.is_some());
+    }
+    let wav_album_dir = wav_root.join(resumed.archive_dir.strip_prefix(&archive_root).unwrap());
+    assert!(wav_album_dir.join("album.rip.json").exists());
+    assert!(
+        svc.verify_manifest_offline(&wav_album_dir.join("album.rip.json"), false)
+            .unwrap()
+            .all_passed
+    );
+
+    // 3. Resume of a Secure track with a recovered sector preserves recovered ProblemRange!
+    let dir2 = tempdir().unwrap();
+    let cfg_rec = FixtureConfig {
+        name: "resume-recovered".into(),
+        faults: vec![ScriptedFault {
+            lba: Lba(15),
+            fault: FaultKind::CorruptByte {
+                attempt: Some(1),
+                byte_offset: 0,
+                xor_mask: 0x55,
+            },
+        }],
+        ..FixtureConfig::default()
+    };
+    let mut drive_rec = SimulatedDrive::from_fixture("sim-rec", cfg_rec);
+    let svc2 = RipService::new(Journal::open_in_memory().unwrap());
+    let mut req2 = RipRequest::default_secure_flac(dir2.path().join("Archive"));
+    req2.fail_point = FailPoint::BeforeManifestPublish;
+    assert!(
+        svc2.run_rip(&mut drive_rec, &req2, &ExtractionControl::default(), None)
+            .is_err()
+    );
+    let job2 = svc2.journal().list_jobs().unwrap()[0].job_id.clone();
+    req2.resume_job_id = Some(job2);
+    req2.fail_point = FailPoint::None;
+    let out2 = svc2
+        .run_rip(&mut drive_rec, &req2, &ExtractionControl::default(), None)
+        .unwrap();
+    assert_eq!(
+        out2.manifest.tracks[0].extraction.result,
+        ExtractionResult::RecoveredLocal
+    );
+    assert!(
+        !out2.manifest.tracks[0].extraction.recovered.is_empty(),
+        "resumed track must preserve recovered evidence ranges!"
+    );
+    assert!(
+        out2.manifest.tracks[0]
+            .extraction
+            .recovered
+            .iter()
+            .any(|r| r.start_lba <= Lba(15) && Lba(15) < r.end_lba_exclusive)
+    );
+    assert!(out2.manifest.complete_lossless_archive);
+    assert!(out2.manifest.tracks[0].extraction.min_independent_reads >= 2);
+
+    // 4. Privacy redaction strips Windows C:\Users\..., Unix /Users/... and serial numbers (PRD §7)
+    let raw_diag = "Drive: ASUS BW-16D1HT Serial: SI987654321\nPath: C:\\Users\\Alice\\Music\\Archive\nUnix: /Users/bob/Archive\nS/N: SN-99999";
+    let clean = rcr_app::sanitize_diagnostic_text(raw_diag);
+    assert!(!clean.contains("Alice"));
+    assert!(!clean.contains("bob"));
+    assert!(!clean.contains("SI987654321"));
+    assert!(!clean.contains("SN-99999"));
+    assert!(clean.contains("<HOME>\\Music\\Archive"));
+    assert!(clean.contains("<HOME>/Archive"));
+    assert!(clean.contains("<REDACTED_SERIAL>"));
+}

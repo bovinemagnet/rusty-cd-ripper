@@ -153,6 +153,9 @@ pub fn build_single_image_from_manifest(
     let raw = std::fs::read_to_string(manifest_path)?;
     let manifest: RipManifestV1 = serde_json::from_str(&raw)
         .map_err(|e| AudioError::FormatMismatch(format!("invalid manifest JSON: {e}")))?;
+    manifest
+        .validate()
+        .map_err(|e| AudioError::FormatMismatch(format!("manifest validation failed: {e}")))?;
     if !manifest.complete || !manifest.complete_lossless_archive {
         return Err(AudioError::FormatMismatch(
             "single-image FLAC+CUE requires a complete, verified lossless archive".into(),
@@ -228,4 +231,25 @@ pub fn build_single_image_from_manifest(
         file_sha256: verified.file_sha256,
         coverage,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn build_single_image_rejects_path_traversal_manifest() {
+        let dir = tempdir().unwrap();
+        let manifest_path = dir.path().join("album.rip.json");
+        let traversal_fixture = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/schema/invalid-path-traversal.json");
+        std::fs::copy(&traversal_fixture, &manifest_path).unwrap();
+        let out_dir = dir.path().join("out");
+        let err = build_single_image_from_manifest(&manifest_path, &out_dir).unwrap_err();
+        assert!(
+            err.to_string().contains("manifest validation failed"),
+            "expected path traversal rejection, got: {err}"
+        );
+    }
 }

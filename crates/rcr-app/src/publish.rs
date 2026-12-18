@@ -77,6 +77,65 @@ pub fn resolve_safe_destination(
     Ok(final_path)
 }
 
+/// Query available unprivileged disk space in bytes on the filesystem containing `path`
+/// (walking up to the nearest existing ancestor directory when `path` does not exist yet).
+pub fn query_available_space_bytes(path: &Path) -> Option<u64> {
+    let mut cur = path;
+    while !cur.exists() {
+        cur = cur.parent()?;
+    }
+
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let cpath = CString::new(cur.as_os_str().as_bytes()).ok()?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(cpath.as_ptr(), &mut stat) };
+        if rc == 0 {
+            let block_size = if stat.f_frsize > 0 {
+                stat.f_frsize as u64
+            } else {
+                stat.f_bsize as u64
+            };
+            Some((stat.f_bavail as u64).saturating_mul(block_size))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetDiskFreeSpaceExW(
+                lp_directory_name: *const u16,
+                lp_free_bytes_available_to_caller: *mut u64,
+                lp_total_number_of_bytes: *mut u64,
+                lp_total_number_of_free_bytes: *mut u64,
+            ) -> i32;
+        }
+        let wide: Vec<u16> = cur
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut avail = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        let ok =
+            unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut total_free) };
+        if ok != 0 { Some(avail) } else { None }
+    }
+
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cur;
+        None
+    }
+}
+
 /// Preflight storage capacity check (PRD §7: never assumes FLAC compression savings; accounts for Test & Copy 2x spools).
 pub fn preflight_capacity(
     required_bytes: u64,
@@ -91,6 +150,60 @@ pub fn preflight_capacity(
         });
     }
     Ok(())
+}
+
+/// Real OS preflight capacity check across one or more target/scratch paths (PRD FR-13, §7 Resources; ADR-08 §1).
+pub fn preflight_capacity_for_paths(
+    paths: &[&Path],
+    required_bytes: u64,
+    simulated_available_bytes: Option<u64>,
+) -> Result<(), PublishError> {
+    if let Some(avail) = simulated_available_bytes {
+        if avail < required_bytes {
+            return Err(PublishError::InsufficientSpace {
+                required: required_bytes,
+                available: avail,
+            });
+        }
+        return Ok(());
+    }
+    for path in paths {
+        if let Some(avail) = query_available_space_bytes(path)
+            && avail < required_bytes
+        {
+            return Err(PublishError::InsufficientSpace {
+                required: required_bytes,
+                available: avail,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Verify whether an existing `album.rip.json` in `dir` belongs to `job_id`.
+/// - Returns `Ok(true)` if `album.rip.json` exists AND belongs to `job_id` (safe to replace job-owned sidecars),
+///   OR if `album.rip.json` does not exist yet AND `is_resuming_same_job_dir` is true (e.g., recovering from a crash
+///   at `BeforeManifestPublish` after this job already wrote sidecars).
+/// - Returns `Ok(false)` if `album.rip.json` does not exist yet on a fresh job (strict no-clobber required!).
+/// - Returns `Err(PublishError::TargetAlreadyExists)` if `album.rip.json` exists and belongs to a different job or is unreadable!
+pub fn verify_job_owns_directory(
+    dir: &Path,
+    job_id: &str,
+    is_resuming_same_job_dir: bool,
+) -> Result<bool, PublishError> {
+    let mp = dir.join("album.rip.json");
+    if !mp.exists() {
+        return Ok(is_resuming_same_job_dir);
+    }
+    let raw =
+        std::fs::read_to_string(&mp).map_err(|_| PublishError::TargetAlreadyExists(mp.clone()))?;
+    let existing: RipManifestV1 =
+        serde_json::from_str(&raw).map_err(|_| PublishError::TargetAlreadyExists(mp.clone()))?;
+    if existing.job_id == job_id {
+        Ok(true)
+    } else {
+        Err(PublishError::TargetAlreadyExists(mp))
+    }
 }
 
 /// Atomic no-clobber publication of a staged file onto the destination filesystem (ADR-08 §2).
@@ -156,13 +269,37 @@ pub fn publish_file_no_clobber(
 
     // Strict OS-level no-clobber commit via hard_link! Fails atomically if dest appeared concurrently.
     let link_res = std::fs::hard_link(&tmp_path, dest);
-    let _ = std::fs::remove_file(&tmp_path);
     match link_res {
-        Ok(()) => {}
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp_path);
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            let _ = std::fs::remove_file(&tmp_path);
             return Err(PublishError::TargetAlreadyExists(dest.to_path_buf()));
         }
-        Err(e) => return Err(PublishError::Io(e)),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
+            // Network share / FAT32 / exFAT fallback (ADR-08 §3): atomic O_CREAT|O_EXCL copy from staged temp.
+            let mut src = File::open(&tmp_path)?;
+            let mut out = match OpenOptions::new().write(true).create_new(true).open(dest) {
+                Ok(f) => f,
+                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(PublishError::TargetAlreadyExists(dest.to_path_buf()));
+                }
+                Err(ce) => {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    return Err(PublishError::Io(ce));
+                }
+            };
+            let _ = std::io::copy(&mut src, &mut out)?;
+            out.flush()?;
+            out.sync_all()?;
+            let _ = std::fs::remove_file(&tmp_path);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PublishError::Io(e));
+        }
     }
 
     sync_dir_best_effort(parent);

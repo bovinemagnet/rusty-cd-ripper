@@ -17,10 +17,15 @@ fn valid_schema_sample_parses_and_validates() {
     let manifest: RipManifestV1 = serde_json::from_str(&raw).expect("parse valid-v1.json");
     manifest.validate().expect("valid manifest must pass");
     assert_eq!(manifest.schema_version, "1.0");
-    assert_eq!(manifest.tracks.len(), 1);
+    assert_eq!(manifest.tracks.len(), 2);
+    assert!(manifest.compute_complete_lossless_archive());
     assert_eq!(
         manifest.tracks[0].pcm_sha256.as_deref(),
         Some(rcr_core::GOLDEN_TRACK1_SHA256)
+    );
+    assert_eq!(
+        manifest.tracks[1].pcm_sha256.as_deref(),
+        Some(rcr_core::GOLDEN_TRACK2_SHA256)
     );
 }
 
@@ -36,6 +41,10 @@ fn invalid_major_version_sample_rejected() {
     let mut m: RipManifestV1 = serde_json::from_str(&valid_raw).unwrap();
     m.schema_version = "1.5".into();
     assert!(m.validate().is_ok());
+    m.schema_version = "1".into();
+    assert!(m.validate().is_err());
+    m.schema_version = "1.abc".into();
+    assert!(m.validate().is_err());
     m.schema_version = "2.0".into();
     assert!(m.validate().is_err());
 }
