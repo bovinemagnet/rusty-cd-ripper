@@ -42,6 +42,8 @@ fn cli_drives_inspect_simulate_rip_and_verify_contract() {
     let insp: serde_json::Value = serde_json::from_slice(&inspect_out.stdout).unwrap();
     assert_eq!(insp["audioTracks"], 2);
     assert_eq!(insp["qualifiedForSecure"], true);
+    assert!(insp["accurateripDiscId"].as_str().is_some());
+    assert!(insp["ctdbTocId"].as_str().is_some());
 
     // 3. `rcr simulate --fixture fixtures/two-track.json --offline --json`
     let fixture = repo_root().join("fixtures/two-track.json");

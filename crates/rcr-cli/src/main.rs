@@ -8,8 +8,9 @@ use rcr_audio::{
 };
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
-    OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, compare_manifests,
-    musicbrainz_disc_id, parse_legacy_rip_log, render_text_report, to_mymediascanner_export,
+    OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, accuraterip_disc_id,
+    compare_manifests, ctdb_toc_id, musicbrainz_disc_id, parse_legacy_rip_log, render_text_report,
+    to_mymediascanner_export,
 };
 use rcr_drive::{
     ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
@@ -349,6 +350,8 @@ struct InspectOutput {
     firmware: String,
     usb_bridge: Option<String>,
     musicbrainz_disc_id: String,
+    accuraterip_disc_id: Option<String>,
+    ctdb_toc_id: Option<String>,
     audio_tracks: usize,
     audio_lead_out_lba: i32,
     qualified_for_secure: bool,
@@ -431,6 +434,10 @@ fn run(cli: Cli) -> u8 {
                 Ok(snap) => {
                     let probe = run_readonly_drive_probe(drv.as_mut()).ok();
                     let mb_id = musicbrainz_disc_id(&snap.layout).unwrap_or_default();
+                    let ar_id = accuraterip_disc_id(&snap.layout)
+                        .ok()
+                        .map(|a| a.formatted());
+                    let ctdb_id = ctdb_toc_id(&snap.layout).ok();
                     let prof = drv.profile();
                     let out = InspectOutput {
                         drive_id: drv.id().to_string(),
@@ -439,6 +446,8 @@ fn run(cli: Cli) -> u8 {
                         firmware: prof.key.firmware.clone(),
                         usb_bridge: prof.key.usb_bridge.clone(),
                         musicbrainz_disc_id: mb_id,
+                        accuraterip_disc_id: ar_id,
+                        ctdb_toc_id: ctdb_id,
                         audio_tracks: snap.layout.audio_tracks.len(),
                         audio_lead_out_lba: snap.layout.audio_lead_out_lba.0,
                         qualified_for_secure: prof.qualified_for_secure(),
