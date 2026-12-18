@@ -152,6 +152,7 @@ pub struct DesktopController {
     pub portable_root: Option<PathBuf>,
     pub journal_path: Option<PathBuf>,
     pub cache_path: Option<PathBuf>,
+    pub settings_path: Option<PathBuf>,
     pub ui_scale_pct: u16,
     pub offline_mode: bool,
     pub network_disclosure_acknowledged: bool,
@@ -190,6 +191,8 @@ pub struct DesktopController {
     pub last_outcome: Option<RipOutcome>,
     pub last_reverification: Option<ReverificationRecord>,
     pub last_listening_advice: Vec<(TrackNumber, rcr_audio::ListeningAdviceReport)>,
+    pub last_replaygain_summary: Option<String>,
+    pub last_single_image_path: Option<PathBuf>,
     pub history: Vec<JobRecord>,
 
     service: RipService,
@@ -211,6 +214,7 @@ impl DesktopController {
             portable_root: None,
             journal_path: None,
             cache_path: None,
+            settings_path: None,
             ui_scale_pct: 100,
             offline_mode: true,
             network_disclosure_acknowledged: false,
@@ -245,6 +249,8 @@ impl DesktopController {
             last_outcome: None,
             last_reverification: None,
             last_listening_advice: Vec::new(),
+            last_replaygain_summary: None,
+            last_single_image_path: None,
             history,
             service,
         }
@@ -260,6 +266,201 @@ impl DesktopController {
         self
     }
 
+    /// Configure persistent desktop preferences JSON file and immediately load saved preferences if present.
+    pub fn with_settings_path(mut self, path: Option<PathBuf>) -> Self {
+        self.settings_path = path.clone();
+        if let Some(p) = path
+            && let Ok(raw) = std::fs::read_to_string(p)
+            && let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw)
+        {
+            if let Some(ar) = v.get("archiveRoot").and_then(|x| x.as_str())
+                && !ar.is_empty()
+            {
+                self.archive_root = PathBuf::from(ar);
+            }
+            if let Some(pr) = v.get("portableRoot").and_then(|x| x.as_str())
+                && !pr.is_empty()
+            {
+                self.portable_root = Some(PathBuf::from(pr));
+            }
+            if let Some(dark) = v.get("darkTheme").and_then(|x| x.as_bool()) {
+                self.theme = if dark {
+                    ThemeMode::Dark
+                } else {
+                    ThemeMode::Light
+                };
+            }
+            if let Some(scale) = v.get("uiScalePct").and_then(|x| x.as_u64())
+                && matches!(scale, 100 | 125 | 150)
+            {
+                self.ui_scale_pct = scale as u16;
+            }
+            if let Some(off) = v.get("offlineMode").and_then(|x| x.as_bool()) {
+                self.offline_mode = off;
+            }
+            if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
+                self.mode = match m {
+                    "burst" => ExtractionMode::Burst,
+                    "test_and_copy" => ExtractionMode::TestAndCopy,
+                    _ => ExtractionMode::Secure,
+                };
+            }
+        }
+        self
+    }
+
+    /// Save current non-secret desktop preferences to `settings_path` (archive/portable roots, theme, scale, mode, offline).
+    pub fn save_settings(&self) {
+        let Some(ref p) = self.settings_path else {
+            return;
+        };
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let mode_str = match self.mode {
+            ExtractionMode::Secure => "secure",
+            ExtractionMode::Burst => "burst",
+            ExtractionMode::TestAndCopy => "test_and_copy",
+        };
+        let payload = serde_json::json!({
+            "archiveRoot": self.archive_root.display().to_string(),
+            "portableRoot": self.portable_root.as_ref().map(|x| x.display().to_string()),
+            "darkTheme": self.theme == ThemeMode::Dark,
+            "uiScalePct": self.ui_scale_pct,
+            "offlineMode": self.offline_mode,
+            "mode": mode_str,
+        });
+        if let Ok(bytes) = serde_json::to_vec_pretty(&payload) {
+            let _ = std::fs::write(p, bytes);
+        }
+    }
+
+    /// Apply decoded CD-Text metadata while preserving all locked manual edits (FR-11, PRD §8 #4).
+    pub fn apply_cdtext_preserving_locks(&mut self, cdtext: &rcr_core::CdTextData) {
+        let Some(ref mut meta) = self.metadata else {
+            return;
+        };
+        self.undo_stack.push(meta.clone());
+        if let Some(ref title) = cdtext.album_title
+            && !meta.album.locked
+        {
+            meta.album.value = title.clone();
+        }
+        if let Some(ref artist) = cdtext.album_performer
+            && !meta.album_artist.locked
+        {
+            meta.album_artist.value = artist.clone();
+        }
+        for t in &mut meta.tracks {
+            let num = t.number.get();
+            if let Some(tt) = cdtext.track_titles.get(&num)
+                && !t.title.locked
+            {
+                t.title.value = tt.clone();
+            }
+            if let Some(tp) = cdtext.track_performers.get(&num)
+                && !t.artist.locked
+            {
+                t.artist.value = tp.clone();
+            }
+            if let Some(isrc) = cdtext.track_isrcs.get(&num)
+                && !t.isrc.locked
+            {
+                t.isrc.value = isrc.clone();
+            }
+        }
+        for row in &mut self.track_rows {
+            if let Some(t) = meta.tracks.iter().find(|m| m.number == row.number) {
+                row.title = t.title.value.clone();
+                row.artist = t.artist.value.clone();
+            }
+        }
+        self.status_banner = format!(
+            "Applied CD-Text metadata ({} pack(s), locked manual edits preserved)",
+            cdtext.valid_packs
+        );
+    }
+
+    pub fn read_cdtext_from_active_drive(&mut self) {
+        let Ok(drv) = self.open_active_drive() else {
+            self.status_banner = "Unable to open active drive for CD-Text read".into();
+            return;
+        };
+        if let Some(cdtext) = drv.read_cdtext() {
+            self.apply_cdtext_preserving_locks(&cdtext);
+        } else {
+            self.status_banner =
+                "No CD-Text found on inserted disc (or unsupported by current drive)".into();
+        }
+    }
+
+    /// Compute non-destructive ReplayGain 2.0 album & track tags from the last verified archive (PRD §8 #4).
+    pub fn compute_last_archive_replaygain(&mut self) -> Result<String, AppError> {
+        let Some(ref out) = self.last_outcome else {
+            return Err(AppError::InvalidSelection(
+                "no completed archive available for ReplayGain analysis".into(),
+            ));
+        };
+        let mut all_energies = Vec::new();
+        let mut album_peak = 0u16;
+        let mut count = 0usize;
+        for t in &out.manifest.tracks {
+            if let Some(art) = t.artifacts.first() {
+                let p = out.archive_dir.join(&art.relative_path);
+                if p.exists() {
+                    let (m, energies) = rcr_audio::measure_lossless_file_replaygain(&p)?;
+                    album_peak = album_peak.max(m.peak_sample);
+                    all_energies.extend(energies);
+                    count += 1;
+                }
+            }
+        }
+        let album = rcr_audio::finalize_from_energies(&all_energies, album_peak);
+        let summary = format!(
+            "ReplayGain 2.0 ({count} tracks): Album Gain {} | Album Peak {} ({:.2} LUFS; archive PCM unmodified)",
+            album.gain_tag, album.peak_tag, album.integrated_lufs
+        );
+        self.last_replaygain_summary = Some(summary.clone());
+        self.status_banner = summary.clone();
+        Ok(summary)
+    }
+
+    /// Assemble a verified single-image `album.flac` + `album.image.cue` + `coverage.json` from the last archive (PRD §8 #1).
+    pub fn build_last_archive_single_image(&mut self) -> Result<PathBuf, AppError> {
+        let mp = self
+            .last_outcome
+            .as_ref()
+            .and_then(|o| o.manifest_path.as_ref())
+            .ok_or_else(|| {
+                AppError::InvalidSelection(
+                    "no published lossless manifest available for single-image export".into(),
+                )
+            })?
+            .clone();
+        let out_dir = self
+            .archive_root
+            .parent()
+            .unwrap_or(&self.archive_root)
+            .join("SingleImage")
+            .join(
+                self.last_outcome
+                    .as_ref()
+                    .unwrap()
+                    .archive_dir
+                    .file_name()
+                    .unwrap_or_default(),
+            );
+        let res = rcr_audio::build_single_image_from_manifest(&mp, &out_dir)?;
+        self.last_single_image_path = Some(res.image_flac_path.clone());
+        self.status_banner = format!(
+            "Built verified single-image FLAC + CUE ({} frames, PCM SHA-256 {}) at {}",
+            res.total_frames,
+            &res.combined_pcm_sha256[..12],
+            res.image_flac_path.display()
+        );
+        Ok(res.image_flac_path)
+    }
+
     /// Cycle accessible UI scale (`100%` -> `125%` -> `150%` -> `100%`, PRD §7 Accessibility).
     pub fn cycle_ui_scale(&mut self) {
         self.ui_scale_pct = match self.ui_scale_pct {
@@ -267,6 +468,7 @@ impl DesktopController {
             125 => 150,
             _ => 100,
         };
+        self.save_settings();
     }
 
     /// Cycle screens via Tab for keyboard-only navigation (PRD §7 Accessibility).
@@ -394,6 +596,7 @@ impl DesktopController {
             ExtractionMode::TestAndCopy => ExtractionMode::Burst,
             ExtractionMode::Burst => ExtractionMode::Secure,
         };
+        self.save_settings();
     }
 
     pub fn cycle_lossless_format(&mut self) {
@@ -787,6 +990,7 @@ impl DesktopController {
                 let trimmed = value.trim();
                 if !trimmed.is_empty() {
                     self.archive_root = PathBuf::from(trimmed);
+                    self.save_settings();
                     self.status_banner =
                         format!("Archive root updated to {}", self.archive_root.display());
                 }
@@ -795,9 +999,11 @@ impl DesktopController {
                 let trimmed = value.trim();
                 if trimmed.is_empty() {
                     self.portable_root = None;
+                    self.save_settings();
                     self.status_banner = "Portable root disabled".into();
                 } else {
                     self.portable_root = Some(PathBuf::from(trimmed));
+                    self.save_settings();
                     self.status_banner = format!("Portable root updated to {trimmed}");
                 }
             }
@@ -961,6 +1167,7 @@ impl DesktopController {
             ThemeMode::Dark => ThemeMode::Light,
             ThemeMode::Light => ThemeMode::Dark,
         };
+        self.save_settings();
     }
 
     pub fn toggle_track_selection(&mut self, index: usize) {
@@ -1374,5 +1581,8 @@ impl Drive for ProfileOverrideDrive {
     }
     fn eject(&mut self) -> Result<(), rcr_core::DriveError> {
         self.inner.eject()
+    }
+    fn read_cdtext(&self) -> Option<rcr_core::CdTextData> {
+        self.inner.read_cdtext()
     }
 }

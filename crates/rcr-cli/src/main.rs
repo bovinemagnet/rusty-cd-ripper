@@ -177,6 +177,8 @@ enum Commands {
         #[arg(long)]
         fixture: Option<PathBuf>,
         #[arg(long)]
+        read_cdtext: bool,
+        #[arg(long)]
         offline: bool,
         #[arg(long)]
         json: bool,
@@ -352,6 +354,8 @@ struct InspectOutput {
     musicbrainz_disc_id: String,
     accuraterip_disc_id: Option<String>,
     ctdb_toc_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cd_text: Option<rcr_core::CdTextData>,
     audio_tracks: usize,
     audio_lead_out_lba: i32,
     qualified_for_secure: bool,
@@ -420,6 +424,7 @@ fn run(cli: Cli) -> u8 {
         Commands::Inspect {
             drive,
             fixture,
+            read_cdtext,
             offline: _,
             json,
         } => {
@@ -438,6 +443,7 @@ fn run(cli: Cli) -> u8 {
                         .ok()
                         .map(|a| a.formatted());
                     let ctdb_id = ctdb_toc_id(&snap.layout).ok();
+                    let cd_text = if read_cdtext { drv.read_cdtext() } else { None };
                     let prof = drv.profile();
                     let out = InspectOutput {
                         drive_id: drv.id().to_string(),
@@ -448,6 +454,7 @@ fn run(cli: Cli) -> u8 {
                         musicbrainz_disc_id: mb_id,
                         accuraterip_disc_id: ar_id,
                         ctdb_toc_id: ctdb_id,
+                        cd_text,
                         audio_tracks: snap.layout.audio_tracks.len(),
                         audio_lead_out_lba: snap.layout.audio_lead_out_lba.0,
                         qualified_for_secure: prof.qualified_for_secure(),
@@ -1310,6 +1317,9 @@ impl Drive for ProfileOverrideDrive {
     }
     fn eject(&mut self) -> Result<(), DriveError> {
         self.inner.eject()
+    }
+    fn read_cdtext(&self) -> Option<rcr_core::CdTextData> {
+        self.inner.read_cdtext()
     }
 }
 

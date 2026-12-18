@@ -589,6 +589,7 @@ impl RustyCdRipperView {
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller.offline_mode = !this.controller.offline_mode;
+                                        this.controller.save_settings();
                                         cx.notify();
                                     })),
                             )
@@ -806,6 +807,40 @@ impl RustyCdRipperView {
                     )
                     .child(
                         div()
+                            .id("btn-review-replaygain")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Compute ReplayGain 2.0")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(e) = this.controller.compute_last_archive_replaygain() {
+                                    this.controller.status_banner =
+                                        format!("ReplayGain unavailable: {e}");
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("btn-review-image")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Export Single-Image FLAC+CUE")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(e) = this.controller.build_last_archive_single_image() {
+                                    this.controller.status_banner =
+                                        format!("Single-image export unavailable: {e}");
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .id("btn-review-open-folder")
                             .px_3()
                             .py_1()
@@ -892,6 +927,17 @@ impl RustyCdRipperView {
                 ));
             }
             panel = panel.child(adv_box);
+        }
+
+        if let Some(ref rg) = self.controller.last_replaygain_summary {
+            panel = panel.child(
+                div()
+                    .p_3()
+                    .bg(rgb(surface))
+                    .border_1()
+                    .border_color(rgb(border))
+                    .child(rg.clone()),
+            );
         }
 
         if let Some(ref rev) = self.controller.last_reverification {
@@ -1429,6 +1475,20 @@ impl Render for RustyCdRipperView {
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller
                                             .begin_inline_edit(InlineEditTarget::SearchQuery);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-read-cdtext")
+                                    .px_2()
+                                    .py_1()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child("CD-Text")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.read_cdtext_from_active_drive();
                                         cx.notify();
                                     })),
                             ),

@@ -575,6 +575,10 @@ impl Drive for MacOsOpticalDrive {
         self.profile.clone()
     }
 
+    fn read_cdtext(&self) -> Option<rcr_core::CdTextData> {
+        MacOsOpticalDrive::read_cdtext(self)
+    }
+
     fn inspect(&mut self) -> Result<DiscSnapshot, DriveError> {
         let fd = self.fd()?;
         let mut buf = vec![0u8; 4096];

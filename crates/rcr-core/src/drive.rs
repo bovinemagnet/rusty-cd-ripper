@@ -101,4 +101,8 @@ pub trait Drive: Send {
     fn inspect(&mut self) -> Result<DiscSnapshot, DriveError>;
     fn read_once(&mut self, req: ReadRequest) -> Result<Observation, DriveError>;
     fn eject(&mut self) -> Result<(), DriveError>;
+    /// Optional read-only CD-Text query (PRD §8 #4); defaults to `None` when unsupported or absent.
+    fn read_cdtext(&self) -> Option<crate::cdtext::CdTextData> {
+        None
+    }
 }

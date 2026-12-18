@@ -379,6 +379,45 @@ fn desktop_first_run_roots_scale_screen_cycle_and_cache_clear_keep_audio_and_his
     assert_eq!(advice.len(), 2);
     assert!(advice[0].1.peak_sample > 0);
 
+    // ReplayGain 2.0 & Single-Image FLAC+CUE run from saved archive with zero optical reads (PRD §8 #1 & #4)
+    let rg = ctrl.compute_last_archive_replaygain().unwrap();
+    assert!(rg.contains("ReplayGain 2.0"));
+    let img_flac = ctrl.build_last_archive_single_image().unwrap();
+    assert!(img_flac.exists());
+
+    // CD-Text applies unlocked fields while preserving manually locked edits (FR-11, PRD §8 #4)
+    ctrl.edit_album_title("Locked Album Title");
+    let mut cdtext = rcr_core::CdTextData {
+        album_title: Some("CD-Text Album".into()),
+        album_performer: Some("CD-Text Artist".into()),
+        valid_packs: 2,
+        ..Default::default()
+    };
+    cdtext.track_titles.insert(1, "CD-Text Track One".into());
+    ctrl.apply_cdtext_preserving_locks(&cdtext);
+    assert_eq!(
+        ctrl.metadata.as_ref().unwrap().album.value,
+        "Locked Album Title"
+    );
+    assert_eq!(
+        ctrl.metadata.as_ref().unwrap().album_artist.value,
+        "CD-Text Artist"
+    );
+    assert_eq!(ctrl.track_rows[0].title, "CD-Text Track One");
+
+    // Persistent settings.json reloads theme, scale, mode, and roots across restarts!
+    let settings_path = dir.path().join("settings.json");
+    ctrl.settings_path = Some(settings_path.clone());
+    ctrl.toggle_theme();
+    ctrl.cycle_ui_scale();
+    ctrl.save_settings();
+    let reloaded =
+        DesktopController::new(Journal::open(&db_path).unwrap(), dir.path().join("Default"))
+            .with_settings_path(Some(settings_path));
+    assert_eq!(reloaded.theme, ThemeMode::Light);
+    assert_eq!(reloaded.ui_scale_pct, 125);
+    assert_eq!(reloaded.archive_root, archive_path);
+
     // Manual offset persists in SQLite and NEVER qualifies an unqualified drive (FR-03, ADR-03)
     ctrl.active_profile.as_mut().unwrap().caps.cache_policy = rcr_core::CachePolicy::Unknown;
     ctrl.set_manual_offset(6).unwrap();
