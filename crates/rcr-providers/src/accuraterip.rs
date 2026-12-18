@@ -1,4 +1,7 @@
-use rcr_core::{AccurateRipChecksums, AccurateRipDiscId, AccurateRipManifest, AccurateRipStatus};
+use rcr_core::{
+    AccurateRipChecksums, AccurateRipDiscId, AccurateRipManifest, AccurateRipMatchRecord,
+    AccurateRipStatus,
+};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -133,6 +136,7 @@ pub fn compare_track_against_pressings(
             v1: Some(local.v1_hex()),
             v2: Some(local.v2_hex()),
             confidence: None,
+            records: Vec::new(),
         };
     }
 
@@ -156,8 +160,29 @@ pub fn compare_track_against_pressings(
             v1: Some(local.v1_hex()),
             v2: Some(local.v2_hex()),
             confidence: None,
+            records: Vec::new(),
         };
     }
+
+    // Retain per-record detail (ADR-05: algorithm, checksum, confidence — never collapsing unrelated pressings!)
+    let records: Vec<AccurateRipMatchRecord> = eligible
+        .iter()
+        .map(|t| {
+            let (algorithm, matched) = if t.crc == local.v2 {
+                ("v2".to_string(), true)
+            } else if t.crc == local.v1 {
+                ("v1".to_string(), true)
+            } else {
+                ("comparable".to_string(), false)
+            };
+            AccurateRipMatchRecord {
+                algorithm,
+                checksum: format!("{:08X}", t.crc),
+                confidence: t.confidence as u32,
+                matched,
+            }
+        })
+        .collect();
 
     // Check v2 match first (taking single best matching pressing confidence — never summing unrelated records!)
     if let Some(best_v2) = eligible
@@ -171,6 +196,7 @@ pub fn compare_track_against_pressings(
             v1: Some(local.v1_hex()),
             v2: Some(local.v2_hex()),
             confidence: Some(best_v2.confidence as u32),
+            records,
         };
     }
 
@@ -186,6 +212,7 @@ pub fn compare_track_against_pressings(
             v1: Some(local.v1_hex()),
             v2: Some(local.v2_hex()),
             confidence: Some(best_v1.confidence as u32),
+            records,
         };
     }
 
@@ -199,6 +226,7 @@ pub fn compare_track_against_pressings(
         v1: Some(local.v1_hex()),
         v2: Some(local.v2_hex()),
         confidence: None,
+        records,
     }
 }
 
@@ -213,6 +241,7 @@ pub fn offline_accuraterip_manifest(
         v1: local.map(|c| c.v1_hex()),
         v2: local.map(|c| c.v2_hex()),
         confidence: None,
+        records: Vec::new(),
     }
 }
 

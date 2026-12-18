@@ -580,6 +580,66 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
         .output()
         .unwrap();
     assert_eq!(bad_cal.status.code(), Some(2));
+
+    // `rcr replaygain --write-to` writes ReplayGain 2.0 tagged FLAC copies preserving bit-exact PCM!
+    let rg_out_dir = dir.path().join("ReplayGainTagged");
+    let rg_out = Command::new(rcr_bin())
+        .args([
+            "replaygain",
+            flac_dir.join("album.rip.json").to_str().unwrap(),
+            "--write-to",
+            rg_out_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        rg_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&rg_out.stderr)
+    );
+    let rg_json: serde_json::Value = serde_json::from_slice(&rg_out.stdout).unwrap();
+    assert_eq!(rg_json["writtenTaggedFiles"].as_array().unwrap().len(), 2);
+    // Verify ReplayGain tags actually written into the tagged FLAC!
+    let first_tagged = PathBuf::from(rg_json["writtenTaggedFiles"][0].as_str().unwrap());
+    let tagged_meta = rcr_audio::read_tags_from_lossless(&first_tagged, 1, 2);
+    assert!(tagged_meta.replaygain_album_gain.is_some());
+    assert!(tagged_meta.replaygain_track_gain.is_some());
+
+    // Verify CTDB TOC ID + Disc CRC32 were emitted into album.rip.json!
+    let man_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(flac_dir.join("album.rip.json")).unwrap())
+            .unwrap();
+    assert!(man_json["disc"]["ctdbTocId"].as_str().is_some());
+    assert_eq!(man_json["disc"]["ctdbDiscCrc32"].as_str().unwrap().len(), 8);
+
+    // `rcr rip-multi` rips two distinct drives concurrently!
+    let multi_dir = dir.path().join("Multi");
+    let multi_out = Command::new(rcr_bin())
+        .args([
+            "rip-multi",
+            "--drive",
+            "sim:drive-a",
+            "--drive",
+            "sim:drive-b",
+            "--output",
+            multi_dir.to_str().unwrap(),
+            "--offline",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        multi_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&multi_out.stderr)
+    );
+    let multi_json: serde_json::Value = serde_json::from_slice(&multi_out.stdout).unwrap();
+    assert_eq!(multi_json.as_array().unwrap().len(), 2);
+    assert_eq!(multi_json[0]["completeLosslessArchive"], true);
+    assert_eq!(multi_json[1]["completeLosslessArchive"], true);
 }
 
 fn walk_find(root: &std::path::Path, target_name: &str) -> Vec<PathBuf> {

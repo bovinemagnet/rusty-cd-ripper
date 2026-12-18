@@ -135,6 +135,12 @@ pub struct RipRequest {
     pub dry_run_no_publish: bool,
     /// Deterministic fault injection for MP3 derivative failure tests (FR-09, PRD §7).
     pub simulate_mp3_failure: bool,
+    /// Optional toggle for writing cover art sidecar (`cover.jpg`/`cover.png`) alongside audio (FR-12; default true).
+    pub write_cover_sidecar: bool,
+    /// Optional directory for retaining failed/interrupted track diagnostic snapshots under a bounded quota (ADR-08 §5).
+    pub failed_spool_dir: Option<PathBuf>,
+    /// Maximum total bytes retained under `failed_spool_dir` (default 512 MiB, ADR-08 §5).
+    pub failed_spool_quota_bytes: u64,
 }
 
 impl RipRequest {
@@ -156,6 +162,9 @@ impl RipRequest {
             resume_job_id: None,
             dry_run_no_publish: false,
             simulate_mp3_failure: false,
+            write_cover_sidecar: true,
+            failed_spool_dir: None,
+            failed_spool_quota_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -521,6 +530,13 @@ impl RipService {
         let mut any_interrupted = false;
         let mut any_cancelled = false;
         let job_start_time = std::time::Instant::now();
+        let total_disc_frames: u64 = layout.audio_tracks.iter().map(|t| t.frames).sum();
+        let mut ctdb_calc = if full_disc {
+            Some(rcr_core::CtdbDiscCrcCalculator::new(total_disc_frames))
+        } else {
+            None
+        };
+        let mut ctdb_all_tracks_fed = full_disc;
 
         for &track_num in &selected_tracks {
             let track = layout.track(track_num).unwrap();
@@ -655,6 +671,7 @@ impl RipService {
                         artifacts: reconciled_archive_artifacts,
                     });
                     album_sectors_done += track.sector_count();
+                    ctdb_all_tracks_fed = false; // Resumed track not freshly streamed in this run
                     continue;
                 }
             }
@@ -754,6 +771,22 @@ impl RipService {
                     test_and_copy_match: outcome.test_and_copy_match,
                 })?;
 
+                if matches!(
+                    outcome.result,
+                    ExtractionResult::Unresolved | ExtractionResult::Interrupted
+                ) && let Some(ref fdir) = req.failed_spool_dir
+                    && req.failed_spool_quota_bytes > 0
+                {
+                    let _ = retain_failed_track_snapshot(
+                        fdir,
+                        req.failed_spool_quota_bytes,
+                        &job_id,
+                        track_num,
+                        &outcome.unresolved,
+                        &outcome.warnings,
+                    );
+                }
+                ctdb_all_tracks_fed = false;
                 track_manifests.push(TrackManifest {
                     number: track_num,
                     start_lba: track.start_lba,
@@ -798,6 +831,9 @@ impl RipService {
                 track.is_last_audio,
             )?;
             outcome.stream_pcm_chunks::<AudioError, _>(64 * 1024, |chunk| {
+                if let Some(ref mut calc) = ctdb_calc {
+                    calc.update_pcm_bytes(chunk);
+                }
                 spool.write_pcm_bytes(chunk)
             })?;
             let (pcm_sha256, ar_local) = spool.finalize()?;
@@ -1135,6 +1171,12 @@ impl RipService {
                 audio_lead_out_lba: layout.audio_lead_out_lba,
                 music_brainz_disc_id: mb_disc_id.clone(),
                 accurate_rip_disc_id: Some(ar_disc_id.formatted()),
+                ctdb_toc_id: rcr_core::ctdb_toc_id(layout).ok(),
+                ctdb_disc_crc32: if ctdb_all_tracks_fed {
+                    ctdb_calc.map(|c| c.finish_hex().0)
+                } else {
+                    None
+                },
                 release_mbid: metadata.release_mbid.clone(),
                 medium_position: metadata.medium_position,
                 catalog_number: metadata.catalog_number.clone(),
@@ -1181,8 +1223,10 @@ impl RipService {
             let archive_job_owned =
                 verify_job_owns_directory(&archive_album_dir, &job_id, is_resuming)?;
 
-            // Optional cover sidecar (FR-12)
-            if let Some(ref cover) = metadata.cover_art {
+            // Optional cover sidecar (FR-12: toggleable via `write_cover_sidecar`)
+            if req.write_cover_sidecar
+                && let Some(ref cover) = metadata.cover_art
+            {
                 let ext = match cover.mime_type.as_str() {
                     "image/png" => "png",
                     "image/webp" => "webp",
@@ -1733,4 +1777,58 @@ fn redact_serial_numbers(input: &str) -> String {
         joined.push('\n');
     }
     joined
+}
+
+/// Retain a compact failed-track recovery/diagnostic snapshot under `dir` while enforcing
+/// `quota_bytes` by evicting oldest retained files first (ADR-08 §5).
+fn retain_failed_track_snapshot(
+    dir: &Path,
+    quota_bytes: u64,
+    job_id: &str,
+    track_number: TrackNumber,
+    unresolved: &[rcr_core::ProblemRange],
+    warnings: &[String],
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let payload = serde_json::to_vec_pretty(&serde_json::json!({
+        "jobId": job_id,
+        "trackNumber": track_number.get(),
+        "savedUtc": Utc::now().to_rfc3339(),
+        "unresolved": unresolved,
+        "warnings": warnings,
+    }))
+    .unwrap_or_default();
+    let dest = dir.join(format!(
+        "{job_id}-track-{:02}.failed.json",
+        track_number.get()
+    ));
+    std::fs::write(&dest, &payload)?;
+
+    // Enforce bounded quota by evicting oldest retained files if total exceeds quota_bytes.
+    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
+    let mut total = 0u64;
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                let len = meta.len();
+                total = total.saturating_add(len);
+                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+                files.push((entry.path(), len, mtime));
+            }
+        }
+    }
+    if total > quota_bytes {
+        files.sort_by_key(|(_, _, t)| *t);
+        for (p, len, _) in files {
+            if total <= quota_bytes || p == dest {
+                break;
+            }
+            if std::fs::remove_file(&p).is_ok() {
+                total = total.saturating_sub(len);
+            }
+        }
+    }
+    Ok(dest)
 }

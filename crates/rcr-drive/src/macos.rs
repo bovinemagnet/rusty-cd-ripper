@@ -274,7 +274,65 @@ pub fn discover_macos_optical_drives() -> Vec<DiscoveredDrive> {
         }
     }
 
+    // FR-01: Also enumerate empty-tray optical drives via `drutil list` so empty drives remain visible!
+    if let Ok(out) = Command::new("drutil").arg("list").output()
+        && out.status.success()
+    {
+        let listed = parse_drutil_list(&String::from_utf8_lossy(&out.stdout));
+        for (idx, (vendor, model, firmware, transport)) in listed.into_iter().enumerate() {
+            let already_mounted = drives.iter().any(|d| {
+                d.profile.key.vendor.eq_ignore_ascii_case(&vendor)
+                    && d.profile.key.model.eq_ignore_ascii_case(&model)
+            });
+            if !already_mounted {
+                let mut profile = unqualified_physical_profile(vendor, model, firmware, transport);
+                profile.caps.max_sectors_per_read = 26;
+                drives.push(DiscoveredDrive {
+                    id: format!("macos:empty-{}", idx + 1),
+                    device_path: String::new(),
+                    platform: "macos".into(),
+                    profile,
+                    hardware_qualified: false,
+                    notes: "macOS optical drive (tray empty — insert audio CD and refresh)".into(),
+                });
+            }
+        }
+    }
+
     drives
+}
+
+/// Pure parser for `drutil list` output lines, e.g.:
+/// `1  ASUS     BW-16D1HT        1.01 via USB`
+pub fn parse_drutil_list(text: &str) -> Vec<(String, String, String, Transport)> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim();
+        let Some(first_tok) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        if first_tok.parse::<usize>().is_err() {
+            continue;
+        }
+        let Some((left, right)) = trimmed.split_once(" via ") else {
+            continue;
+        };
+        let transport = match right.trim().to_ascii_uppercase().as_str() {
+            s if s.contains("USB") => Transport::Usb,
+            s if s.contains("SATA") => Transport::Sata,
+            s if s.contains("ATAPI") => Transport::Atapi,
+            s if s.contains("SCSI") => Transport::Scsi,
+            _ => Transport::Unknown,
+        };
+        let parts: Vec<&str> = left.split_whitespace().collect();
+        if parts.len() >= 4 {
+            let vendor = parts[1].to_string();
+            let firmware = parts[parts.len() - 1].to_string();
+            let model = parts[2..parts.len() - 1].join(" ");
+            out.push((vendor, model, firmware, transport));
+        }
+    }
+    out
 }
 
 fn query_macos_usb_bridges() -> BTreeMap<String, String> {
@@ -416,6 +474,16 @@ pub struct MacOsOpticalDrive {
 
 impl MacOsOpticalDrive {
     pub fn open(info: DiscoveredDrive) -> Result<Self, DriveError> {
+        if info.device_path.is_empty() {
+            return Ok(Self {
+                id: info.id,
+                device_path: PathBuf::new(),
+                profile: info.profile,
+                file: None,
+                media_generation: 1,
+                last_toc_fingerprint: None,
+            });
+        }
         let device_path = PathBuf::from(&info.device_path);
         let file = open_raw_cd_device(&device_path)?;
         Ok(Self {
@@ -449,6 +517,9 @@ impl MacOsOpticalDrive {
     }
 
     fn fd(&self) -> Result<libc::c_int, DriveError> {
+        if self.device_path.as_os_str().is_empty() {
+            return Err(DriveError::NoMedia);
+        }
         self.file
             .as_ref()
             .map(AsRawFd::as_raw_fd)
@@ -579,6 +650,14 @@ impl Drive for MacOsOpticalDrive {
         MacOsOpticalDrive::read_cdtext(self)
     }
 
+    fn read_mcn(&self) -> Option<String> {
+        MacOsOpticalDrive::read_mcn(self)
+    }
+
+    fn read_isrc(&self, track_number: u8) -> Option<String> {
+        MacOsOpticalDrive::read_isrc(self, track_number)
+    }
+
     fn inspect(&mut self) -> Result<DiscSnapshot, DriveError> {
         let fd = self.fd()?;
         let mut buf = vec![0u8; 4096];
@@ -602,21 +681,7 @@ impl Drive for MacOsOpticalDrive {
         }
 
         let actual = (req.buffer_length as usize).min(buf.len());
-        let mut raw_toc = parse_apple_cdtoc_bytes(&buf[..actual])?;
-
-        // Best-effort MCN + per-track ISRC enrichment on first inspect of a new disc (FR-14).
-        let preliminary_fp = DiscLayout::from_raw_toc(raw_toc.clone())
-            .map(|l| l.toc_fingerprint)
-            .ok();
-        let is_new_disc = self.last_toc_fingerprint.as_deref() != preliminary_fp.as_deref();
-        if is_new_disc {
-            raw_toc.media_catalog_number = self.read_mcn();
-            for t in &mut raw_toc.tracks {
-                if t.kind == TrackKind::Audio {
-                    t.isrc = self.read_isrc(t.number.get());
-                }
-            }
-        }
+        let raw_toc = parse_apple_cdtoc_bytes(&buf[..actual])?;
 
         let layout = DiscLayout::from_raw_toc(raw_toc.clone()).map_err(|e| {
             DriveError::Unsupported(format!("invalid or unsupported disc layout: {e}"))
@@ -856,5 +921,30 @@ mod tests {
         assert_eq!(toc.tracks[0].flags.pre_emphasis, TriState::False);
         assert_eq!(toc.tracks[1].start_lba, Lba(450));
         assert_eq!(toc.tracks[1].flags.pre_emphasis, TriState::True);
+    }
+
+    #[test]
+    fn parses_drutil_list_empty_tray_drives() {
+        let sample = "   Vendor   Product           Rev \n\n1  ASUS     BW-16D1HT         1.01 via USB\n2  PIONEER  BD-RW BDR-XS07    1.03 via SATA\n";
+        let list = parse_drutil_list(sample);
+        assert_eq!(list.len(), 2);
+        assert_eq!(
+            list[0],
+            (
+                "ASUS".into(),
+                "BW-16D1HT".into(),
+                "1.01".into(),
+                Transport::Usb
+            )
+        );
+        assert_eq!(
+            list[1],
+            (
+                "PIONEER".into(),
+                "BD-RW BDR-XS07".into(),
+                "1.03".into(),
+                Transport::Sata
+            )
+        );
     }
 }

@@ -93,6 +93,10 @@ pub struct DiscManifest {
     pub audio_lead_out_lba: Lba,
     pub music_brainz_disc_id: String,
     pub accurate_rip_disc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdb_toc_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ctdb_disc_crc32: Option<String>,
     pub release_mbid: Option<String>,
     pub medium_position: Option<u16>,
     pub catalog_number: Option<String>,
@@ -128,6 +132,16 @@ pub struct ExtractionManifest {
     pub test_and_copy_match: Option<bool>,
 }
 
+/// Individual pressing record checked during AccurateRip comparison (ADR-05: retain per-record detail).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccurateRipMatchRecord {
+    pub algorithm: String,
+    pub checksum: String,
+    pub confidence: u32,
+    pub matched: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccurateRipManifest {
@@ -136,6 +150,8 @@ pub struct AccurateRipManifest {
     pub v1: Option<String>,
     pub v2: Option<String>,
     pub confidence: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub records: Vec<AccurateRipMatchRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -523,6 +539,12 @@ pub fn render_text_report(manifest: &RipManifestV1) -> String {
         "MusicBrainz ID:   {}\n",
         manifest.disc.music_brainz_disc_id
     ));
+    if let Some(ref ctdb_id) = manifest.disc.ctdb_toc_id {
+        out.push_str(&format!("CTDB TOC ID:      {ctdb_id}\n"));
+    }
+    if let Some(ref ctdb_crc) = manifest.disc.ctdb_disc_crc32 {
+        out.push_str(&format!("CTDB Disc CRC32:  {ctdb_crc}\n"));
+    }
     out.push_str(&format!(
         "Archive Status:   {}\n",
         if manifest.complete_lossless_archive {
@@ -683,6 +705,8 @@ mod tests {
                 audio_lead_out_lba: Lba(900),
                 music_brainz_disc_id: "test".into(),
                 accurate_rip_disc_id: None,
+                ctdb_toc_id: None,
+                ctdb_disc_crc32: None,
                 release_mbid: None,
                 medium_position: None,
                 catalog_number: None,
@@ -722,6 +746,7 @@ mod tests {
                     v1: None,
                     v2: None,
                     confidence: None,
+                    records: Vec::new(),
                 },
                 artifacts: vec![ArtifactManifest {
                     relative_path: "01 - Track 01.flac".into(),

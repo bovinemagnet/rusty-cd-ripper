@@ -43,12 +43,13 @@ pub use fixture::{
 };
 pub use legacy_log::{LegacyRipLogSummary, LegacyRipperKind, LegacyTrackLog, parse_legacy_rip_log};
 pub use manifest::{
-    AccurateRipManifest, AccurateRipStatus, ApplicationManifest, ArtifactManifest, DiscManifest,
-    DriveManifest, ExtractionManifest, FileRecheckStatus, FileValidationOutcome,
-    MANIFEST_SCHEMA_VERSION, ManifestComparison, ManifestError, MyMediaScannerExport,
-    MyMediaScannerTrackRecord, POLICY_VERSION, ReverificationEntry, ReverificationRecord,
-    RipManifestV1, SelectionManifest, SettingsManifest, TrackComparison, TrackComparisonStatus,
-    TrackManifest, compare_manifests, render_text_report, to_mymediascanner_export,
+    AccurateRipManifest, AccurateRipMatchRecord, AccurateRipStatus, ApplicationManifest,
+    ArtifactManifest, DiscManifest, DriveManifest, ExtractionManifest, FileRecheckStatus,
+    FileValidationOutcome, MANIFEST_SCHEMA_VERSION, ManifestComparison, ManifestError,
+    MyMediaScannerExport, MyMediaScannerTrackRecord, POLICY_VERSION, ReverificationEntry,
+    ReverificationRecord, RipManifestV1, SelectionManifest, SettingsManifest, TrackComparison,
+    TrackComparisonStatus, TrackManifest, compare_manifests, render_text_report,
+    to_mymediascanner_export,
 };
 pub use metadata::{
     AlbumMetadata, ArtistCredit, CoverArt, EditableField, ReleaseCandidate, TrackMetadata,

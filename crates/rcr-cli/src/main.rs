@@ -156,6 +156,8 @@ struct RipArgs {
     #[arg(long)]
     cover: Option<PathBuf>,
     #[arg(long)]
+    no_cover_sidecar: bool,
+    #[arg(long)]
     offline: bool,
     #[arg(long)]
     json: bool,
@@ -178,6 +180,8 @@ enum Commands {
         fixture: Option<PathBuf>,
         #[arg(long)]
         read_cdtext: bool,
+        #[arg(long)]
+        read_isrc: bool,
         #[arg(long)]
         offline: bool,
         #[arg(long)]
@@ -333,8 +337,26 @@ enum Commands {
         json: bool,
     },
     /// Compute non-destructive ReplayGain 2.0 track and album gain/peak tags from an archived manifest (PRD §8 #4).
+    /// Pass `--write-to <DIR>` to write bit-exact verified FLAC copies with ReplayGain 2.0 VorbisComment tags.
     Replaygain {
         manifest: PathBuf,
+        #[arg(long)]
+        write_to: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Rip multiple distinct optical drives concurrently using ParallelDriveQueue with strict one-job-per-drive locking (PRD §8 #4).
+    RipMulti {
+        #[arg(long = "drive", required = true)]
+        drives: Vec<String>,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "secure")]
+        mode: ModeArg,
+        #[arg(long)]
+        offline: bool,
         #[arg(long)]
         json: bool,
     },
@@ -367,6 +389,10 @@ struct InspectOutput {
     ctdb_toc_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     cd_text: Option<rcr_core::CdTextData>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    media_catalog_number: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    track_isrcs: Vec<(u8, String)>,
     audio_tracks: usize,
     audio_lead_out_lba: i32,
     qualified_for_secure: bool,
@@ -436,6 +462,7 @@ fn run(cli: Cli) -> u8 {
             drive,
             fixture,
             read_cdtext,
+            read_isrc,
             offline: _,
             json,
         } => {
@@ -455,6 +482,19 @@ fn run(cli: Cli) -> u8 {
                         .map(|a| a.formatted());
                     let ctdb_id = ctdb_toc_id(&snap.layout).ok();
                     let cd_text = if read_cdtext { drv.read_cdtext() } else { None };
+                    let media_catalog_number = if read_isrc {
+                        drv.read_mcn()
+                    } else {
+                        snap.raw_toc.media_catalog_number.clone()
+                    };
+                    let mut track_isrcs = Vec::new();
+                    if read_isrc {
+                        for t in &snap.layout.audio_tracks {
+                            if let Some(code) = drv.read_isrc(t.number.get()) {
+                                track_isrcs.push((t.number.get(), code));
+                            }
+                        }
+                    }
                     let prof = drv.profile();
                     let out = InspectOutput {
                         drive_id: drv.id().to_string(),
@@ -466,6 +506,8 @@ fn run(cli: Cli) -> u8 {
                         accuraterip_disc_id: ar_id,
                         ctdb_toc_id: ctdb_id,
                         cd_text,
+                        media_catalog_number,
+                        track_isrcs,
                         audio_tracks: snap.layout.audio_tracks.len(),
                         audio_lead_out_lba: snap.layout.audio_lead_out_lba.0,
                         qualified_for_secure: prof.qualified_for_secure(),
@@ -929,6 +971,7 @@ fn run(cli: Cli) -> u8 {
                 disc_total,
                 compilation,
                 cover,
+                no_cover_sidecar,
                 offline,
                 json,
                 events,
@@ -1070,6 +1113,7 @@ fn run(cli: Cli) -> u8 {
             req.metadata = meta_opt;
             req.resume_job_id = resume;
             req.offline = offline;
+            req.write_cover_sidecar = !no_cover_sidecar;
 
             execute_rip(active_drive.as_mut(), &req, db.as_deref(), json, events)
         }
@@ -1342,10 +1386,6 @@ fn run(cli: Cli) -> u8 {
                 eprintln!("error: manifest validation failed: {e}");
                 return EXIT_INVALID_OR_UNSUPPORTED;
             }
-            if let Err(e) = parsed.validate() {
-                eprintln!("error: manifest validation failed: {e}");
-                return EXIT_INVALID_OR_UNSUPPORTED;
-            }
             let exported = to_mymediascanner_export(&parsed);
             if json {
                 println!("{}", serde_json::to_string_pretty(&exported).unwrap());
@@ -1385,7 +1425,11 @@ fn run(cli: Cli) -> u8 {
             }
         },
 
-        Commands::Replaygain { manifest, json } => {
+        Commands::Replaygain {
+            manifest,
+            write_to,
+            json,
+        } => {
             let raw = match std::fs::read_to_string(&manifest) {
                 Ok(s) => s,
                 Err(e) => {
@@ -1410,6 +1454,7 @@ fn run(cli: Cli) -> u8 {
             };
             let mut all_energies: Vec<f64> = Vec::new();
             let mut album_peak: u16 = 0;
+            let mut track_measurements = Vec::new();
             let mut track_results: Vec<serde_json::Value> = Vec::new();
 
             for t in &parsed.tracks {
@@ -1428,6 +1473,7 @@ fn run(cli: Cli) -> u8 {
                             "replaygainTrackPeak": m.peak_tag,
                             "integratedLufs": m.integrated_lufs,
                         }));
+                        track_measurements.push((t, art, p, m));
                     }
                     Err(e) => {
                         eprintln!("error measuring {}: {e}", p.display());
@@ -1436,22 +1482,157 @@ fn run(cli: Cli) -> u8 {
                 }
             }
             let album = finalize_from_energies(&all_energies, album_peak);
+
+            let mut written_files: Vec<String> = Vec::new();
+            if let Some(ref out_dir) = write_to {
+                if let Err(e) = std::fs::create_dir_all(out_dir) {
+                    eprintln!("error creating {}: {e}", out_dir.display());
+                    return EXIT_IO_FAILURE;
+                }
+                let audio_total = parsed.tracks.len() as u8;
+                for (t, art, src_path, m) in track_measurements {
+                    let expected_pcm = art
+                        .decoded_pcm_sha256
+                        .as_deref()
+                        .or(t.pcm_sha256.as_deref())
+                        .unwrap_or("");
+                    if expected_pcm.is_empty() {
+                        eprintln!("error: missing PCM SHA-256 for track {:02}", t.number.get());
+                        return EXIT_INTEGRITY_OR_REFERENCE_CONFLICT;
+                    }
+                    let mut tags =
+                        rcr_audio::read_tags_from_lossless(&src_path, t.number.get(), audio_total);
+                    tags.replaygain_track_gain = Some(m.gain_tag.clone());
+                    tags.replaygain_track_peak = Some(m.peak_tag.clone());
+                    tags.replaygain_album_gain = Some(album.gain_tag.clone());
+                    tags.replaygain_album_peak = Some(album.peak_tag.clone());
+
+                    let dest_rel = PathBuf::from(&art.relative_path).with_extension("flac");
+                    let dest_path = out_dir.join(&dest_rel);
+                    if dest_path.exists() {
+                        eprintln!(
+                            "error: refusing to clobber existing {}",
+                            dest_path.display()
+                        );
+                        return EXIT_IO_FAILURE;
+                    }
+                    let mut enc: Box<dyn rcr_audio::Encoder> =
+                        match rcr_audio::FlacEncoder::create(&dest_path, &tags) {
+                            Ok(e) => Box::new(e),
+                            Err(e) => {
+                                eprintln!("error creating FLAC {}: {e}", dest_path.display());
+                                return EXIT_IO_FAILURE;
+                            }
+                        };
+                    if let Err(e) = rcr_audio::stream_decode_lossless_frames(&src_path, |chunk| {
+                        enc.write_frames(chunk)
+                    }) {
+                        eprintln!("error decoding {}: {e}", src_path.display());
+                        return EXIT_IO_FAILURE;
+                    }
+                    if let Err(e) = enc.finish() {
+                        eprintln!("error finalizing {}: {e}", dest_path.display());
+                        return EXIT_IO_FAILURE;
+                    }
+                    if let Err(e) = rcr_audio::verify_lossless_against_source(
+                        &dest_path,
+                        expected_pcm,
+                        t.frames,
+                    ) {
+                        let _ = std::fs::remove_file(&dest_path);
+                        eprintln!("error: tagged FLAC PCM verification failed: {e}");
+                        return EXIT_INTEGRITY_OR_REFERENCE_CONFLICT;
+                    }
+                    written_files.push(dest_path.display().to_string());
+                }
+            }
+
             let out_json = serde_json::json!({
                 "replaygainAlbumGain": album.gain_tag,
                 "replaygainAlbumPeak": album.peak_tag,
                 "albumIntegratedLufs": album.integrated_lufs,
                 "archivePcmUnmodified": true,
+                "writtenTaggedFiles": written_files,
                 "tracks": track_results,
             });
             if json {
                 println!("{}", serde_json::to_string_pretty(&out_json).unwrap());
             } else {
                 println!(
-                    "Album ReplayGain 2.0: {} (Peak {}, {:.2} LUFS, archive PCM unmodified)",
-                    album.gain_tag, album.peak_tag, album.integrated_lufs
+                    "Album ReplayGain 2.0: {} (Peak {}, {:.2} LUFS, archive PCM unmodified{})",
+                    album.gain_tag,
+                    album.peak_tag,
+                    album.integrated_lufs,
+                    if written_files.is_empty() {
+                        String::new()
+                    } else {
+                        format!(", wrote {} tagged FLAC(s)", written_files.len())
+                    }
                 );
             }
             EXIT_OK
+        }
+
+        Commands::RipMulti {
+            drives,
+            output,
+            db,
+            mode,
+            offline,
+            json,
+        } => {
+            let queue = rcr_app::ParallelDriveQueue::new(db);
+            let mut jobs: Vec<(Box<dyn Drive>, RipRequest)> = Vec::new();
+            for (idx, drv_id) in drives.iter().enumerate() {
+                let drv = match open_drive(drv_id, None) {
+                    Ok(d) => d,
+                    Err((code, msg)) => {
+                        eprintln!("error opening {drv_id}: {msg}");
+                        return code;
+                    }
+                };
+                let mut req = RipRequest::default_secure_flac(output.join(format!("drive-{idx}")));
+                req.mode = mode.into();
+                req.offline = offline;
+                jobs.push((drv, req));
+            }
+            let ctrl = ExtractionControl::default();
+            install_sigint_cancel_hook(&ctrl);
+            let results = queue.run_parallel(jobs, &ctrl);
+            let mut any_err = false;
+            let mut summaries = Vec::new();
+            for (drv_id, res) in drives.iter().zip(results) {
+                match res {
+                    Ok(out) => {
+                        summaries.push(serde_json::json!({
+                            "drive": drv_id,
+                            "jobId": out.job_id,
+                            "complete": out.manifest.complete,
+                            "completeLosslessArchive": out.manifest.complete_lossless_archive,
+                            "archiveDir": out.archive_dir.display().to_string(),
+                        }));
+                    }
+                    Err(e) => {
+                        any_err = true;
+                        summaries.push(serde_json::json!({
+                            "drive": drv_id,
+                            "error": e.to_string(),
+                        }));
+                    }
+                }
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&summaries).unwrap());
+            } else {
+                for s in &summaries {
+                    println!("{s}");
+                }
+            }
+            if any_err {
+                EXIT_INTEGRITY_OR_REFERENCE_CONFLICT
+            } else {
+                EXIT_OK
+            }
         }
     }
 }

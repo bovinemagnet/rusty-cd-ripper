@@ -102,6 +102,38 @@ pub fn parse_mmc_formatted_toc_lba(buf: &[u8]) -> Result<RawToc, DriveError> {
     })
 }
 
+/// Parse an MMC-3 `READ TOC` Format 0x02 (Full TOC, 11-byte descriptors) response to extract
+/// session 1's audio lead-out LBA (point 0xA2) when multiple sessions exist (CD-Extra, FR-02).
+pub fn parse_mmc_full_toc_audio_leadout(buf: &[u8]) -> Option<Lba> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let declared_len = (u16::from_be_bytes([buf[0], buf[1]]) as usize + 2).min(buf.len());
+    if declared_len < 4 {
+        return None;
+    }
+    let first_session = buf[2];
+    let last_session = buf[3];
+    if last_session <= first_session {
+        return None;
+    }
+    let desc = &buf[4..declared_len];
+    for chunk in desc.as_chunks::<11>().0 {
+        let session = chunk[0];
+        let adr_ctrl = chunk[1];
+        let adr = (adr_ctrl >> 4) & 0x0F;
+        let point = chunk[3];
+        if session == first_session && adr == 1 && point == 0xA2 {
+            let pmin = chunk[8] as i32;
+            let psec = chunk[9] as i32;
+            let pframe = chunk[10] as i32;
+            let abs_sectors = (pmin * 60 + psec) * 75 + pframe;
+            return Some(Lba(abs_sectors - 150));
+        }
+    }
+    None
+}
+
 /// Split interleaved MMC `READ CD` audio + 294-byte C2 error flag buffers into separate audio PCM and per-sector alerts.
 pub fn split_mmc_audio_and_c2(
     raw: &[u8],
@@ -130,7 +162,8 @@ pub fn split_mmc_audio_and_c2(
 pub mod sg_io {
     use super::*;
     use crate::platform::{
-        DiscoveredDrive, ScsiSense, build_mmc_read_cd_cdb, build_mmc_read_toc_cdb,
+        DiscoveredDrive, ScsiSense, build_mmc_read_cd_cdb, build_mmc_read_cdtext_cdb,
+        build_mmc_read_full_toc_cdb, build_mmc_read_toc_cdb,
     };
     use rcr_core::{
         C2Availability, CapabilityState, DiscLayout, DiscSnapshot, Drive, DriveProfile,
@@ -286,11 +319,39 @@ pub mod sg_io {
             self.profile.clone()
         }
 
+        fn read_cdtext(&self) -> Option<rcr_core::CdTextData> {
+            let mut buf = vec![0u8; 4096];
+            let cdb = build_mmc_read_cdtext_cdb(buf.len() as u16);
+            let n = self.exec_sg_io(&cdb, &mut buf, 10_000, Lba(0)).ok()?;
+            if n < 4 {
+                return None;
+            }
+            let declared = (u16::from_be_bytes([buf[0], buf[1]]) as usize + 2).min(n);
+            if declared <= 4 {
+                return None;
+            }
+            let parsed = rcr_core::parse_cdtext_packs(&buf[4..declared]);
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+
         fn inspect(&mut self) -> Result<DiscSnapshot, DriveError> {
             let mut buf = vec![0u8; 804];
             let cdb = build_mmc_read_toc_cdb(buf.len() as u16);
             let n = self.exec_sg_io(&cdb, &mut buf, 10_000, Lba(0))?;
-            let raw_toc = parse_mmc_formatted_toc_lba(&buf[..n])?;
+            let mut raw_toc = parse_mmc_formatted_toc_lba(&buf[..n])?;
+
+            // FR-02: Query Full TOC (Format 0x02) for multi-session audio lead-out on CD-Extra discs!
+            let mut full_buf = vec![0u8; 4096];
+            let full_cdb = build_mmc_read_full_toc_cdb(full_buf.len() as u16);
+            if let Ok(fn_len) = self.exec_sg_io(&full_cdb, &mut full_buf, 10_000, Lba(0)) {
+                raw_toc.audio_session_lead_out_lba =
+                    parse_mmc_full_toc_audio_leadout(&full_buf[..fn_len]);
+            }
+
             let layout = DiscLayout::from_raw_toc(raw_toc.clone())
                 .map_err(|e| DriveError::Unsupported(format!("invalid disc layout: {e}")))?;
 
@@ -444,5 +505,23 @@ mod tests {
         assert_eq!(audio[0], 0xAA);
         assert_eq!(audio[BYTES_PER_SECTOR], 0xBB);
         assert_eq!(alerts, vec![false, true]);
+    }
+
+    #[test]
+    fn parses_mmc_full_toc_multi_session_audio_leadout() {
+        let mut buf = Vec::new();
+        let len: u16 = 2 + 2 * 11;
+        buf.extend_from_slice(&len.to_be_bytes());
+        buf.push(1); // first_session = 1
+        buf.push(2); // last_session = 2 (CD-Extra!)
+        // Session 1 point 0xA2 lead-out at 00:14:00 (MSF 1050 => LBA 900)
+        buf.extend_from_slice(&[1, 0x10, 0, 0xA2, 0, 0, 0, 0, 0, 14, 0]);
+        // Session 2 point 0xA2 lead-out at 01:00:00
+        buf.extend_from_slice(&[2, 0x14, 0, 0xA2, 0, 0, 0, 0, 1, 0, 0]);
+        assert_eq!(parse_mmc_full_toc_audio_leadout(&buf), Some(Lba(900)));
+
+        // Single-session disc returns None
+        buf[3] = 1;
+        assert_eq!(parse_mmc_full_toc_audio_leadout(&buf), None);
     }
 }

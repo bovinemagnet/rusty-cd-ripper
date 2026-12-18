@@ -105,4 +105,12 @@ pub trait Drive: Send {
     fn read_cdtext(&self) -> Option<crate::cdtext::CdTextData> {
         None
     }
+    /// Optional Media Catalog Number (MCN) readback (may seek the optical head; opt-in).
+    fn read_mcn(&self) -> Option<String> {
+        None
+    }
+    /// Optional per-track ISRC readback (may seek the optical head; opt-in).
+    fn read_isrc(&self, _track_number: u8) -> Option<String> {
+        None
+    }
 }

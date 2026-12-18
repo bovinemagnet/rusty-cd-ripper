@@ -10,8 +10,63 @@ use rcr_core::{
 
 pub const IOCTL_CDROM_READ_TOC: u32 = 0x0002_4000;
 pub const IOCTL_CDROM_RAW_READ: u32 = 0x0002_403E;
+pub const IOCTL_CDROM_READ_TOC_EX: u32 = 0x0002_4054;
+pub const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
 pub const IOCTL_STORAGE_EJECT_MEDIA: u32 = 0x002D_4808;
 pub const CDROM_TRACK_MODE_CDDA: u32 = 2; // CDDA track mode in Windows RAW_READ_INFO
+
+/// Cross-platform parser for Windows `STORAGE_DEVICE_DESCRIPTOR` (from `IOCTL_STORAGE_QUERY_PROPERTY`).
+/// Extracts VendorId, ProductId, ProductRevision, and BusType (deliberately ignoring SerialNumberOffset, FR-03 & PRD §7 Privacy!).
+pub fn parse_windows_storage_device_descriptor(
+    buf: &[u8],
+) -> Option<(String, String, String, rcr_core::Transport)> {
+    // STORAGE_DEVICE_DESCRIPTOR fixed header is 36 bytes:
+    // 0..4 Version, 4..8 Size, 8 DeviceType, 9 DeviceTypeModifier, 10 RemovableMedia, 11 CommandQueueing,
+    // 12..16 VendorIdOffset, 16..20 ProductIdOffset, 20..24 ProductRevisionOffset, 24..28 SerialNumberOffset,
+    // 28..32 BusType (u32 LE)
+    if buf.len() < 32 {
+        return None;
+    }
+    let read_cstr = |off_bytes: [u8; 4]| -> String {
+        let off = u32::from_le_bytes(off_bytes) as usize;
+        if off == 0 || off >= buf.len() {
+            return String::new();
+        }
+        let slice = &buf[off..];
+        let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
+        String::from_utf8_lossy(&slice[..end]).trim().to_string()
+    };
+    let vendor = read_cstr([buf[12], buf[13], buf[14], buf[15]]);
+    let model = read_cstr([buf[16], buf[17], buf[18], buf[19]]);
+    let firmware = read_cstr([buf[20], buf[21], buf[22], buf[23]]);
+    let bus_type = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
+    let transport = match bus_type {
+        0x01 => rcr_core::Transport::Scsi,
+        0x02 => rcr_core::Transport::Atapi,
+        0x03 => rcr_core::Transport::Atapi, // ATA
+        0x07 => rcr_core::Transport::Usb,
+        0x0B => rcr_core::Transport::Sata,
+        _ => rcr_core::Transport::Unknown,
+    };
+    Some((
+        if vendor.is_empty() {
+            "Unknown".into()
+        } else {
+            vendor
+        },
+        if model.is_empty() {
+            "Optical".into()
+        } else {
+            model
+        },
+        if firmware.is_empty() {
+            "unknown".into()
+        } else {
+            firmware
+        },
+        transport,
+    ))
+}
 
 /// Windows `RAW_READ_INFO` layout for `IOCTL_CDROM_RAW_READ` (2048-byte DiskOffset addressing!).
 /// Note ADR-03: Windows `RAW_READ_INFO.DiskOffset` uses **2048-byte** sector units (`lba * 2048`),
@@ -187,12 +242,16 @@ pub mod win32 {
             if dtype == DRIVE_CDROM {
                 let ch = letter as char;
                 let dev_path = format!(r"\\.\{ch}:");
-                let mut profile = unqualified_physical_profile(
-                    "Windows".into(),
-                    format!("Optical-{ch}"),
-                    "unknown".into(),
-                    Transport::Unknown,
-                );
+                let (vendor, model, firmware, transport) = query_windows_device_identity(&dev_path)
+                    .unwrap_or_else(|| {
+                        (
+                            "Windows".into(),
+                            format!("Optical-{ch}"),
+                            "unknown".into(),
+                            Transport::Unknown,
+                        )
+                    });
+                let mut profile = unqualified_physical_profile(vendor, model, firmware, transport);
                 profile.caps.max_sectors_per_read = 16;
                 out.push(DiscoveredDrive {
                     id: format!("windows:{ch}"),
@@ -205,6 +264,62 @@ pub mod win32 {
             }
         }
         out
+    }
+
+    #[repr(C)]
+    struct StoragePropertyQuery {
+        property_id: u32,
+        query_type: u32,
+        additional_parameters: [u8; 4],
+    }
+
+    fn query_windows_device_identity(
+        dev_path: &str,
+    ) -> Option<(String, String, String, Transport)> {
+        let wide: Vec<u16> = dev_path.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: Valid NUL-terminated UTF-16 path; metadata-only handle (access = 0) closed before return.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null_mut(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return None;
+        }
+        let query = StoragePropertyQuery {
+            property_id: 0, // StorageDeviceProperty
+            query_type: 0,  // PropertyStandardQuery
+            additional_parameters: [0; 4],
+        };
+        let mut out_buf = vec![0u8; 1024];
+        let mut returned = 0u32;
+        // SAFETY: `query` and `out_buf` are valid buffers across `DeviceIoControl`.
+        let ok = unsafe {
+            DeviceIoControl(
+                handle,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                &query as *const StoragePropertyQuery as *const c_void,
+                std::mem::size_of::<StoragePropertyQuery>() as u32,
+                out_buf.as_mut_ptr() as *mut c_void,
+                out_buf.len() as u32,
+                &mut returned,
+                std::ptr::null_mut(),
+            )
+        };
+        // SAFETY: Closing valid handle opened above.
+        unsafe {
+            CloseHandle(handle);
+        }
+        if ok == 0 {
+            return None;
+        }
+        parse_windows_storage_device_descriptor(&out_buf[..(returned as usize).min(out_buf.len())])
     }
 
     pub struct Win32OpticalDrive {
@@ -307,7 +422,41 @@ pub mod win32 {
                     ))),
                 };
             }
-            let raw_toc = parse_windows_cdrom_toc(&buf[..returned as usize])?;
+            let mut raw_toc = parse_windows_cdrom_toc(&buf[..returned as usize])?;
+            // FR-02: Query Full TOC via IOCTL_CDROM_READ_TOC_EX (Format 2, MSF=1) for CD-Extra audio lead-out!
+            #[repr(C)]
+            struct CdromReadTocEx {
+                format_and_msf: u8, // low 4 bits = Format (2 = FULL_TOC), bit 7 = Msf (1)
+                session_track: u8,
+                reserved2: u8,
+                reserved3: u8,
+            }
+            let toc_ex_req = CdromReadTocEx {
+                format_and_msf: 0x82,
+                session_track: 1,
+                reserved2: 0,
+                reserved3: 0,
+            };
+            let mut full_buf = vec![0u8; 4096];
+            let mut full_ret: u32 = 0;
+            // SAFETY: Valid IOCTL_CDROM_READ_TOC_EX buffers across DeviceIoControl.
+            let ok_ex = unsafe {
+                DeviceIoControl(
+                    self.handle,
+                    IOCTL_CDROM_READ_TOC_EX,
+                    &toc_ex_req as *const CdromReadTocEx as *const c_void,
+                    std::mem::size_of::<CdromReadTocEx>() as u32,
+                    full_buf.as_mut_ptr() as *mut c_void,
+                    full_buf.len() as u32,
+                    &mut full_ret,
+                    std::ptr::null_mut(),
+                )
+            };
+            if ok_ex != 0 {
+                raw_toc.audio_session_lead_out_lba = crate::linux::parse_mmc_full_toc_audio_leadout(
+                    &full_buf[..(full_ret as usize).min(full_buf.len())],
+                );
+            }
             let layout = DiscLayout::from_raw_toc(raw_toc.clone())
                 .map_err(|e| DriveError::Unsupported(format!("invalid disc layout: {e}")))?;
             if let Some(ref prev) = self.last_toc_fp
@@ -457,5 +606,29 @@ mod tests {
         assert_eq!(toc.tracks[0].start_lba, Lba(0));
         assert_eq!(toc.tracks[1].start_lba, Lba(450));
         assert_eq!(toc.tracks[1].flags.pre_emphasis, TriState::True);
+    }
+
+    #[test]
+    fn parses_windows_storage_device_descriptor_without_serial() {
+        let mut buf = vec![0u8; 128];
+        let v_off: u32 = 40;
+        let p_off: u32 = 56;
+        let r_off: u32 = 80;
+        let s_off: u32 = 96;
+        buf[12..16].copy_from_slice(&v_off.to_le_bytes());
+        buf[16..20].copy_from_slice(&p_off.to_le_bytes());
+        buf[20..24].copy_from_slice(&r_off.to_le_bytes());
+        buf[24..28].copy_from_slice(&s_off.to_le_bytes());
+        buf[28..32].copy_from_slice(&0x07u32.to_le_bytes()); // BusTypeUsb
+        buf[40..45].copy_from_slice(b"ASUS\0");
+        buf[56..66].copy_from_slice(b"BW-16D1HT\0");
+        buf[80..85].copy_from_slice(b"1.01\0");
+        buf[96..110].copy_from_slice(b"SECRET-SN-999\0");
+
+        let (v, m, fw, tr) = parse_windows_storage_device_descriptor(&buf).unwrap();
+        assert_eq!(v, "ASUS");
+        assert_eq!(m, "BW-16D1HT");
+        assert_eq!(fw, "1.01");
+        assert_eq!(tr, rcr_core::Transport::Usb);
     }
 }

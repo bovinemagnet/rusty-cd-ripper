@@ -14,7 +14,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
       - name: Check formatting
@@ -27,3 +28,18 @@ jobs:
         run: cargo test --workspace --features rcr-app/mp3 --locked
       - name: Run workspace tests (accuraterip-online feature)
         run: cargo test --workspace --features rcr-app/accuraterip-online --locked
+      - name: Verify single GPUI version
+        run: cargo tree -p rcr-desktop -i gpui
+
+  supply-chain:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check dependency advisories (cargo-audit)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Check dependency licences & bans (cargo-deny)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          arguments: --all-features check licenses bans sources

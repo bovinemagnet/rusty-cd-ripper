@@ -77,6 +77,8 @@
         "audioLeadOutLba": { "type": "integer", "minimum": 0 },
         "musicBrainzDiscId": { "type": "string" },
         "accurateRipDiscId": { "type": ["string", "null"] },
+        "ctdbTocId": { "type": ["string", "null"] },
+        "ctdbDiscCrc32": { "type": ["string", "null"], "pattern": "^[0-9A-F]{8}$" },
         "releaseMbid": { "type": ["string", "null"] },
         "mediumPosition": { "type": ["integer", "null"] },
         "catalogNumber": { "type": ["string", "null"] },
@@ -165,7 +167,20 @@
               "reason": { "type": "string" },
               "v1": { "type": ["string", "null"], "pattern": "^[0-9A-F]{8}$" },
               "v2": { "type": ["string", "null"], "pattern": "^[0-9A-F]{8}$" },
-              "confidence": { "type": ["integer", "null"], "minimum": 0 }
+              "confidence": { "type": ["integer", "null"], "minimum": 0 },
+              "records": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "required": ["algorithm", "checksum", "confidence", "matched"],
+                  "properties": {
+                    "algorithm": { "type": "string" },
+                    "checksum": { "type": "string", "pattern": "^[0-9A-F]{8}$" },
+                    "confidence": { "type": "integer", "minimum": 0 },
+                    "matched": { "type": "boolean" }
+                  }
+                }
+              }
             }
           },
           "artifacts": {

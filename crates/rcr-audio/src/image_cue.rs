@@ -172,12 +172,42 @@ pub fn build_single_image_from_manifest(
     let image_cue_path = output_dir.join("album.image.cue");
     let coverage_path = output_dir.join("coverage.json");
 
+    // Extract real album/artist/date/genre/cover tags from the verified lossless archive instead of dummy strings!
+    let first_tags = manifest
+        .tracks
+        .first()
+        .and_then(|t| t.artifacts.first())
+        .map(|art| {
+            crate::verify::read_tags_from_lossless(
+                &source_dir.join(&art.relative_path),
+                1,
+                manifest.tracks.len() as u8,
+            )
+        })
+        .unwrap_or_default();
+    let album_name = if first_tags.album.trim().is_empty() {
+        format!("Disc {}", manifest.disc.music_brainz_disc_id)
+    } else {
+        first_tags.album.clone()
+    };
+    let album_artist_name = if !first_tags.album_artist.trim().is_empty() {
+        first_tags.album_artist.clone()
+    } else if !first_tags.artist.trim().is_empty() {
+        first_tags.artist.clone()
+    } else {
+        "Unknown Artist".into()
+    };
+
     let tags = TrackTags {
-        album: format!("Disc {}", manifest.disc.music_brainz_disc_id),
+        album: album_name,
         title: "Full Disc Image".into(),
-        artist: "Archive".into(),
-        album_artist: "Archive".into(),
+        artist: album_artist_name.clone(),
+        album_artist: album_artist_name,
+        date: first_tags.date,
+        original_date: first_tags.original_date,
+        genre: first_tags.genre,
         musicbrainz_album_id: manifest.disc.release_mbid.clone(),
+        cover_art: first_tags.cover_art,
         ..TrackTags::default()
     };
 

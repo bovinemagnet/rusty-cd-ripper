@@ -39,6 +39,20 @@ pub fn build_mmc_read_toc_cdb(allocation_length: u16) -> [u8; 10] {
     ]
 }
 
+/// Cross-platform MMC-3 SCSI `READ TOC` format 0x02 (Full TOC / multi-session) CDB builder (10 bytes, FR-02).
+pub fn build_mmc_read_full_toc_cdb(allocation_length: u16) -> [u8; 10] {
+    let alloc = allocation_length.to_be_bytes();
+    [
+        0x43, // READ TOC
+        0x02, // MSF = 1
+        0x02, // Format 0010b: Full TOC (all sessions)
+        0x00, 0x00, 0x00, 0x01,     // Starting session 1
+        alloc[0], // Allocation length MSB
+        alloc[1], // Allocation length LSB
+        0x00,
+    ]
+}
+
 /// Cross-platform MMC-3 SCSI `READ TOC` format 0x05 (CD-Text) CDB builder (10 bytes, PRD §8 #4).
 pub fn build_mmc_read_cdtext_cdb(allocation_length: u16) -> [u8; 10] {
     let alloc = allocation_length.to_be_bytes();
@@ -135,6 +149,38 @@ pub fn discover_system_drives() -> Vec<DiscoveredDrive> {
     }
 }
 
+/// Walk a Linux sysfs SCSI device path upwards to detect USB transport and USB bridge identity
+/// (`"<product> (vvvv:pppp)"`), deliberately ignoring `serial` (FR-03, PRD §7 Privacy).
+pub fn detect_linux_sysfs_transport(sys_dev: &std::path::Path) -> (Transport, Option<String>) {
+    let canonical = std::fs::canonicalize(sys_dev).unwrap_or_else(|_| sys_dev.to_path_buf());
+    let mut cur = Some(canonical.as_path());
+    while let Some(dir) = cur {
+        let vid_p = dir.join("idVendor");
+        let pid_p = dir.join("idProduct");
+        if vid_p.exists() && pid_p.exists() {
+            let vid = std::fs::read_to_string(&vid_p)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let pid = std::fs::read_to_string(&pid_p)
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase();
+            let prod = std::fs::read_to_string(dir.join("product"))
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let bridge = match prod {
+                Some(p) => format!("{p} ({vid}:{pid})"),
+                None => format!("{vid}:{pid}"),
+            };
+            return (Transport::Usb, Some(bridge));
+        }
+        cur = dir.parent();
+    }
+    (Transport::Scsi, None)
+}
+
 #[cfg(target_os = "linux")]
 fn discover_linux_drives() -> Vec<DiscoveredDrive> {
     let mut out = Vec::new();
@@ -155,12 +201,15 @@ fn discover_linux_drives() -> Vec<DiscoveredDrive> {
                     .unwrap_or_else(|_| "unknown".into())
                     .trim()
                     .to_string();
+                let (transport, usb_bridge) = detect_linux_sysfs_transport(&sys_dev);
+                let mut profile = unqualified_physical_profile(vendor, model, firmware, transport);
+                profile.key.usb_bridge = usb_bridge;
                 let dev_path = format!("/dev/{name}");
                 out.push(DiscoveredDrive {
                     id: format!("linux:{name}"),
                     device_path: dev_path,
                     platform: "linux".into(),
-                    profile: unqualified_physical_profile(vendor, model, firmware, Transport::Scsi),
+                    profile,
                     hardware_qualified: false,
                     notes: "Linux SG_IO optical device; requires hardware calibration before secure badge".into(),
                 });
@@ -267,5 +316,27 @@ impl Drive for UnqualifiedSystemDrive {
             "Eject not available for unqualified device {}",
             self.info.device_path
         )))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_linux_sysfs_usb_bridge_without_reading_serial() {
+        let dir = tempfile::tempdir().unwrap();
+        let usb_root = dir.path().join("usb1/1-2");
+        let scsi_dev = usb_root.join("1-2:1.0/host0/target0:0:0/0:0:0:0");
+        std::fs::create_dir_all(&scsi_dev).unwrap();
+        std::fs::write(usb_root.join("idVendor"), "174c\n").unwrap();
+        std::fs::write(usb_root.join("idProduct"), "1153\n").unwrap();
+        std::fs::write(usb_root.join("product"), "Ugreen Storage Device\n").unwrap();
+        std::fs::write(usb_root.join("serial"), "SECRET-SERIAL-123\n").unwrap();
+
+        let (tr, bridge) = detect_linux_sysfs_transport(&scsi_dev);
+        assert_eq!(tr, Transport::Usb);
+        assert_eq!(bridge.as_deref(), Some("Ugreen Storage Device (174c:1153)"));
+        assert!(!bridge.unwrap().contains("SECRET"));
     }
 }
