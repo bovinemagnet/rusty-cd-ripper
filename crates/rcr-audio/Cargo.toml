@@ -12,6 +12,7 @@ mp3 = []
 hound.workspace = true
 rcr-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 symphonia.workspace = true
 thiserror.workspace = true
 

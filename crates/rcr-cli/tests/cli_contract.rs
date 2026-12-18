@@ -442,6 +442,50 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
     assert_eq!(log_json["ripper"], "exact_audio_copy");
     assert_eq!(log_json["tracks"][0]["accurateRipConfidence"], 12);
 
+    // 1f. `rcr image` builds a verified single-image album.flac matching exact §5 GOLDEN_BOTH_SHA256!
+    let img_dir = dir.path().join("SingleImage");
+    let img_out = Command::new(rcr_bin())
+        .args([
+            "image",
+            flac_dir.join("album.rip.json").to_str().unwrap(),
+            "--output",
+            img_dir.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        img_out.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&img_out.stderr)
+    );
+    let img_json: serde_json::Value = serde_json::from_slice(&img_out.stdout).unwrap();
+    assert_eq!(img_json["combinedPcmSha256"], rcr_core::GOLDEN_BOTH_SHA256);
+    assert!(img_dir.join("album.flac").exists());
+    assert!(img_dir.join("album.image.cue").exists());
+    assert!(img_dir.join("coverage.json").exists());
+
+    // 1g. `rcr replaygain` computes non-destructive ReplayGain 2.0 album & track tags!
+    let rg_out = Command::new(rcr_bin())
+        .args([
+            "replaygain",
+            flac_dir.join("album.rip.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(rg_out.status.code(), Some(0));
+    let rg_json: serde_json::Value = serde_json::from_slice(&rg_out.stdout).unwrap();
+    assert_eq!(rg_json["archivePcmUnmodified"], true);
+    assert_eq!(rg_json["tracks"].as_array().unwrap().len(), 2);
+    assert!(
+        rg_json["replaygainAlbumGain"]
+            .as_str()
+            .unwrap()
+            .ends_with(" dB")
+    );
+
     // 2. Offline barcode lookup makes zero network calls and returns exit 0
     let bc_out = Command::new(rcr_bin())
         .args([

@@ -1,0 +1,231 @@
+use crate::encoder::{Encoder, TrackTags};
+use crate::flac::FlacEncoder;
+use crate::spool::AudioError;
+use crate::verify::{stream_decode_lossless_frames, verify_lossless_against_source};
+use rcr_core::{
+    FRAMES_PER_SECTOR, Lba, RipManifestV1, StreamingSha256, TrackKind, TrackNumber, format_cue_msf,
+    frames_to_le_bytes,
+};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoverageRegionKind {
+    CoveredAudio,
+    HtoaDeferred,
+    SkippedDataSession,
+    UnresolvedGap,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CoverageRegion {
+    pub start_lba: Lba,
+    pub end_lba_exclusive: Lba,
+    pub kind: CoverageRegionKind,
+    pub track_number: Option<TrackNumber>,
+    pub note: String,
+}
+
+/// Explicit disc coverage map documenting every physical sector range (PRD §8 #1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DiscCoverageMap {
+    pub disc_id: String,
+    pub audio_lead_out_lba: Lba,
+    pub total_covered_frames: u64,
+    pub regions: Vec<CoverageRegion>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SingleImageBuildResult {
+    pub image_flac_path: PathBuf,
+    pub image_cue_path: PathBuf,
+    pub coverage_path: PathBuf,
+    pub total_frames: u64,
+    pub combined_pcm_sha256: String,
+    pub file_sha256: String,
+    pub coverage: DiscCoverageMap,
+}
+
+/// Build an explicit `DiscCoverageMap` from a validated Manifest v1 without inventing gaps (PRD §8 #1).
+pub fn build_disc_coverage_map(manifest: &RipManifestV1) -> DiscCoverageMap {
+    let mut regions = Vec::new();
+    let mut total_covered_frames = 0u64;
+
+    if let Some(first_audio) = manifest.tracks.first()
+        && first_audio.start_lba.0 > 0
+    {
+        regions.push(CoverageRegion {
+            start_lba: Lba(0),
+            end_lba_exclusive: first_audio.start_lba,
+            kind: CoverageRegionKind::HtoaDeferred,
+            track_number: None,
+            note: "Pre-track-01 HTOA region deferred (not included in image)".into(),
+        });
+    }
+
+    for t in &manifest.tracks {
+        if t.extraction.result.is_publishable_pcm() && !t.artifacts.is_empty() {
+            total_covered_frames += t.frames;
+            regions.push(CoverageRegion {
+                start_lba: t.start_lba,
+                end_lba_exclusive: t.end_lba_exclusive,
+                kind: CoverageRegionKind::CoveredAudio,
+                track_number: Some(t.number),
+                note: format!("Verified audio track {:02}", t.number.get()),
+            });
+        } else {
+            regions.push(CoverageRegion {
+                start_lba: t.start_lba,
+                end_lba_exclusive: t.end_lba_exclusive,
+                kind: CoverageRegionKind::UnresolvedGap,
+                track_number: Some(t.number),
+                note: format!(
+                    "Track {:02} unresolved or missing artifact (omitted from image)",
+                    t.number.get()
+                ),
+            });
+        }
+    }
+
+    for raw_t in &manifest.disc.raw_toc.tracks {
+        if raw_t.kind == TrackKind::Data {
+            regions.push(CoverageRegion {
+                start_lba: raw_t.start_lba,
+                end_lba_exclusive: manifest.disc.raw_toc.lead_out_lba,
+                kind: CoverageRegionKind::SkippedDataSession,
+                track_number: Some(raw_t.number),
+                note: "Data track / session explicitly skipped (never read as audio)".into(),
+            });
+        }
+    }
+
+    DiscCoverageMap {
+        disc_id: manifest.disc.music_brainz_disc_id.clone(),
+        audio_lead_out_lba: manifest.disc.audio_lead_out_lba,
+        total_covered_frames,
+        regions,
+    }
+}
+
+/// Generate a single-image UTF-8 CUE sheet with file-relative `INDEX 01 MM:SS:FF` positions (ADR-02, PRD §8 #1).
+/// Never adds 150 to file positions and never invents `INDEX 00` from silence.
+pub fn generate_single_image_cue(
+    image_filename: &str,
+    album_title: &str,
+    album_artist: &str,
+    disc_id: &str,
+    tracks: &[(TrackNumber, u32, Option<u32>)], // (track_num, index01_file_sectors, optional_measured_index00_file_sectors)
+) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("REM DISCID {disc_id}\n"));
+    out.push_str(&format!(
+        "REM COMMENT \"Rusty CD Ripper {} single-image CUE\"\n",
+        env!("CARGO_PKG_VERSION")
+    ));
+    out.push_str(&format!("PERFORMER \"{}\"\n", escape_cue(album_artist)));
+    out.push_str(&format!("TITLE \"{}\"\n", escape_cue(album_title)));
+    out.push_str(&format!("FILE \"{}\" WAVE\n", escape_cue(image_filename)));
+
+    for &(tn, idx01_sectors, idx00_opt) in tracks {
+        out.push_str(&format!("  TRACK {:02} AUDIO\n", tn.get()));
+        if let Some(idx00) = idx00_opt {
+            out.push_str(&format!("    INDEX 00 {}\n", format_cue_msf(idx00)));
+        }
+        out.push_str(&format!("    INDEX 01 {}\n", format_cue_msf(idx01_sectors)));
+    }
+    out
+}
+
+fn escape_cue(s: &str) -> String {
+    s.replace('"', "'")
+}
+
+/// Assemble a verified single-image `album.flac` + `album.image.cue` + `coverage.json` from an already-archived
+/// complete lossless manifest with ZERO optical reads, independently re-decoding and verifying the combined PCM SHA-256!
+pub fn build_single_image_from_manifest(
+    manifest_path: &Path,
+    output_dir: &Path,
+) -> Result<SingleImageBuildResult, AudioError> {
+    let raw = std::fs::read_to_string(manifest_path)?;
+    let manifest: RipManifestV1 = serde_json::from_str(&raw)
+        .map_err(|e| AudioError::FormatMismatch(format!("invalid manifest JSON: {e}")))?;
+    if !manifest.complete || !manifest.complete_lossless_archive {
+        return Err(AudioError::FormatMismatch(
+            "single-image FLAC+CUE requires a complete, verified lossless archive".into(),
+        ));
+    }
+
+    let source_dir = manifest_path
+        .parent()
+        .ok_or_else(|| AudioError::FormatMismatch("manifest has no parent directory".into()))?;
+    std::fs::create_dir_all(output_dir)?;
+
+    let image_filename = "album.flac";
+    let image_flac_path = output_dir.join(image_filename);
+    let image_cue_path = output_dir.join("album.image.cue");
+    let coverage_path = output_dir.join("coverage.json");
+
+    let tags = TrackTags {
+        album: format!("Disc {}", manifest.disc.music_brainz_disc_id),
+        title: "Full Disc Image".into(),
+        artist: "Archive".into(),
+        album_artist: "Archive".into(),
+        musicbrainz_album_id: manifest.disc.release_mbid.clone(),
+        ..TrackTags::default()
+    };
+
+    let mut enc: Box<dyn Encoder> = Box::new(FlacEncoder::create(&image_flac_path, &tags)?);
+    let mut combined_sha = StreamingSha256::new();
+    let mut total_frames = 0u64;
+    let mut cue_tracks: Vec<(TrackNumber, u32, Option<u32>)> = Vec::new();
+
+    for t in &manifest.tracks {
+        let art = t.artifacts.first().ok_or_else(|| {
+            AudioError::FormatMismatch(format!("track {:02} has no artifact", t.number.get()))
+        })?;
+        let track_path = source_dir.join(&art.relative_path);
+        let file_sectors = u32::try_from(total_frames / (FRAMES_PER_SECTOR as u64))
+            .map_err(|_| AudioError::FormatMismatch("image sector count exceeds u32".into()))?;
+        cue_tracks.push((t.number, file_sectors, None));
+
+        stream_decode_lossless_frames(&track_path, |chunk| {
+            combined_sha.update(&frames_to_le_bytes(chunk));
+            total_frames += chunk.len() as u64;
+            enc.write_frames(chunk)
+        })?;
+    }
+
+    let staged = enc.finish()?;
+    let expected_combined_pcm_sha = combined_sha.finalize_hex();
+
+    // Independently reopen & decode the full single-image FLAC and verify exact concatenated PCM SHA-256!
+    let verified =
+        verify_lossless_against_source(&staged.path, &expected_combined_pcm_sha, total_frames)?;
+
+    let coverage = build_disc_coverage_map(&manifest);
+    let cue_text = generate_single_image_cue(
+        image_filename,
+        &tags.album,
+        &tags.album_artist,
+        &manifest.disc.music_brainz_disc_id,
+        &cue_tracks,
+    );
+    std::fs::write(&image_cue_path, cue_text)?;
+    let cov_bytes = serde_json::to_vec_pretty(&coverage)
+        .map_err(|e| AudioError::FormatMismatch(e.to_string()))?;
+    std::fs::write(&coverage_path, cov_bytes)?;
+
+    Ok(SingleImageBuildResult {
+        image_flac_path,
+        image_cue_path,
+        coverage_path,
+        total_frames,
+        combined_pcm_sha256: verified.decoded_pcm_sha256,
+        file_sha256: verified.file_sha256,
+        coverage,
+    })
+}

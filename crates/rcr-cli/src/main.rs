@@ -1,7 +1,10 @@
 use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use rcr_app::{AppError, Journal, RipRequest, RipService};
-use rcr_audio::{AudioCodec, Mp3Preset, analyze_lossless_file_listening_advice};
+use rcr_audio::{
+    AudioCodec, Mp3Preset, analyze_lossless_file_listening_advice,
+    build_single_image_from_manifest, finalize_from_energies, measure_lossless_file_replaygain,
+};
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
     OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, compare_manifests,
@@ -291,6 +294,20 @@ enum Commands {
     },
     /// Export an album.rip.json manifest as a MyMediaScanner read-only interchange document (Arch §3).
     ExportScanner {
+        manifest: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Assemble a verified single-image album.flac + album.image.cue + coverage.json from a complete archive (PRD §8 #1).
+    Image {
+        manifest: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compute non-destructive ReplayGain 2.0 track and album gain/peak tags from an archived manifest (PRD §8 #4).
+    Replaygain {
         manifest: PathBuf,
         #[arg(long)]
         json: bool,
@@ -1092,6 +1109,95 @@ fn run(cli: Cli) -> u8 {
                     exported.music_brainz_disc_id,
                     exported.tracks.len(),
                     exported.complete_lossless_archive
+                );
+            }
+            EXIT_OK
+        }
+
+        Commands::Image {
+            manifest,
+            output,
+            json,
+        } => match build_single_image_from_manifest(&manifest, &output) {
+            Ok(res) => {
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                } else {
+                    println!(
+                        "Built verified single-image FLAC ({} frames, PCM SHA-256 {}): {}",
+                        res.total_frames,
+                        res.combined_pcm_sha256,
+                        res.image_flac_path.display()
+                    );
+                }
+                EXIT_OK
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                EXIT_INTEGRITY_OR_REFERENCE_CONFLICT
+            }
+        },
+
+        Commands::Replaygain { manifest, json } => {
+            let raw = match std::fs::read_to_string(&manifest) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            let parsed: RipManifestV1 = match serde_json::from_str(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: invalid manifest JSON: {e}");
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                }
+            };
+            let Some(dir) = manifest.parent() else {
+                eprintln!("error: manifest has no parent directory");
+                return EXIT_IO_FAILURE;
+            };
+            let mut all_energies: Vec<f64> = Vec::new();
+            let mut album_peak: u16 = 0;
+            let mut track_results: Vec<serde_json::Value> = Vec::new();
+
+            for t in &parsed.tracks {
+                let Some(art) = t.artifacts.first() else {
+                    continue;
+                };
+                let p = dir.join(&art.relative_path);
+                match measure_lossless_file_replaygain(&p) {
+                    Ok((m, energies)) => {
+                        album_peak = album_peak.max(m.peak_sample);
+                        all_energies.extend(energies);
+                        track_results.push(serde_json::json!({
+                            "trackNumber": t.number.get(),
+                            "relativePath": art.relative_path,
+                            "replaygainTrackGain": m.gain_tag,
+                            "replaygainTrackPeak": m.peak_tag,
+                            "integratedLufs": m.integrated_lufs,
+                        }));
+                    }
+                    Err(e) => {
+                        eprintln!("error measuring {}: {e}", p.display());
+                        return EXIT_IO_FAILURE;
+                    }
+                }
+            }
+            let album = finalize_from_energies(&all_energies, album_peak);
+            let out_json = serde_json::json!({
+                "replaygainAlbumGain": album.gain_tag,
+                "replaygainAlbumPeak": album.peak_tag,
+                "albumIntegratedLufs": album.integrated_lufs,
+                "archivePcmUnmodified": true,
+                "tracks": track_results,
+            });
+            if json {
+                println!("{}", serde_json::to_string_pretty(&out_json).unwrap());
+            } else {
+                println!(
+                    "Album ReplayGain 2.0: {} (Peak {}, {:.2} LUFS, archive PCM unmodified)",
+                    album.gain_tag, album.peak_tag, album.integrated_lufs
                 );
             }
             EXIT_OK
