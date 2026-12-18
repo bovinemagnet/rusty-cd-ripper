@@ -246,15 +246,26 @@ impl RustyCdRipperView {
                         view.controller.release_candidates = outcome.candidates;
                         if count == 0 {
                             view.controller.status_banner = format!(
-                                "MusicBrainz returned no matching releases{stale_note} — edit fields manually"
+                                "MusicBrainz returned no matching releases{stale_note} — edit fields manually or try Search MB"
                             );
                         } else if count == 1 {
+                            view.controller.screen = AppScreen::Workspace;
                             view.controller.select_release_candidate(0);
                             if !stale_note.is_empty() {
                                 view.controller.status_banner.push_str(stale_note);
                             }
+                            if !view.controller.offline_mode
+                                && let Some(mbid) = view
+                                    .controller
+                                    .metadata
+                                    .as_ref()
+                                    .and_then(|m| m.release_mbid.clone())
+                            {
+                                view.start_background_enrich_release(mbid, cx);
+                            }
                         } else {
                             // FR-10: Never silently pick between ambiguous releases!
+                            view.controller.screen = AppScreen::Workspace;
                             view.controller.status_banner = format!(
                                 "Found {count} matching releases{stale_note} — select the exact pressing in the sidebar"
                             );
@@ -276,10 +287,66 @@ impl RustyCdRipperView {
         .detach();
     }
 
-    fn start_background_search(&mut self, query: String, cx: &mut Context<Self>) {
+    fn start_background_enrich_release(&mut self, release_mbid: String, cx: &mut Context<Self>) {
         if self.controller.offline_mode {
+            return;
+        }
+        let Some(layout) = self
+            .controller
+            .active_snapshot
+            .as_ref()
+            .map(|s| s.layout.clone())
+        else {
+            return;
+        };
+        let cache_path = self.controller.cache_path.clone();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let rt = tokio::runtime::Runtime::new()
+                        .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
+                    let cache = cache_path.as_deref().and_then(|p| ProviderCache::open(p).ok());
+                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false)?;
+                    rt.block_on(client.lookup_release_by_mbid(
+                        &release_mbid,
+                        &layout,
+                        cache.as_ref(),
+                    ))
+                })
+                .await;
+
+            let _ = this.update(cx, |view, cx| {
+                if let Ok(Some(enriched)) = res {
+                    let still_selected = view
+                        .controller
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.release_mbid.as_deref())
+                        == Some(enriched.release_mbid.as_str());
+                    if still_selected {
+                        view.controller.preview_release_candidate(&enriched);
+                        view.controller.status_banner = format!(
+                            "Enriched release \"{}\" ({}, {}) with MusicBrainz composer/ISRC credits",
+                            enriched.title,
+                            enriched.country.as_deref().unwrap_or("?"),
+                            enriched.date.as_deref().unwrap_or("?")
+                        );
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn start_background_search(&mut self, query: String, cx: &mut Context<Self>) {
+        let offline = self.controller.offline_mode;
+        let cache_path = self.controller.cache_path.clone();
+        if offline && cache_path.is_none() {
             self.controller.status_banner =
-                "Offline mode active — barcode/text search suppressed (enable Online in Setup)"
+                "Offline mode active — barcode/text search suppressed (enable Online to search MusicBrainz)"
                     .into();
             cx.notify();
             return;
@@ -295,7 +362,11 @@ impl RustyCdRipperView {
             return;
         };
 
-        self.controller.status_banner = format!("Searching MusicBrainz for \"{query}\"...");
+        self.controller.status_banner = if offline {
+            format!("Checking local cache for \"{query}\" (offline)...")
+        } else {
+            format!("Searching MusicBrainz for \"{query}\"...")
+        };
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -304,15 +375,16 @@ impl RustyCdRipperView {
                 .spawn(async move {
                     let rt = tokio::runtime::Runtime::new()
                         .map_err(|e| MusicBrainzError::Network(e.to_string()))?;
-                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false)?;
+                    let cache = cache_path.as_deref().and_then(|p| ProviderCache::open(p).ok());
+                    let client = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, offline)?;
                     let digits_only = !query.is_empty()
                         && query
                             .chars()
                             .all(|c| c.is_ascii_digit() || c == '-' || c == ' ');
                     if digits_only {
-                        rt.block_on(client.lookup_by_barcode(&query, &layout))
+                        rt.block_on(client.lookup_by_barcode_cached(&query, &layout, cache.as_ref()))
                     } else {
-                        rt.block_on(client.search_releases(&query, &layout))
+                        rt.block_on(client.search_releases_cached(&query, &layout, cache.as_ref()))
                     }
                 })
                 .await;
@@ -321,14 +393,29 @@ impl RustyCdRipperView {
                 match res {
                     Ok(outcome) => {
                         let count = outcome.candidates.len();
-                        view.controller.release_candidates = outcome.candidates;
-                        view.controller.status_banner = if count == 0 {
-                            "No matching releases found for search query".into()
+                        let stale_note = if outcome.stale_offline {
+                            " [stale offline cache]"
+                        } else if outcome.from_cache {
+                            " [cached]"
                         } else {
-                            format!(
-                                "Found {count} release(s) — select the exact pressing in the sidebar"
-                            )
+                            ""
                         };
+                        view.controller.release_candidates = outcome.candidates;
+                        if count == 0 {
+                            view.controller.status_banner = format!(
+                                "No matching releases found for search query{stale_note}"
+                            );
+                        } else {
+                            view.controller.screen = AppScreen::Workspace;
+                            view.controller.status_banner = format!(
+                                "Found {count} release(s){stale_note} — select the exact pressing in the sidebar"
+                            );
+                        }
+                    }
+                    Err(MusicBrainzError::OfflineMode) => {
+                        view.controller.status_banner =
+                            "Offline mode active — no cached search results found (zero network calls)"
+                                .into();
                     }
                     Err(e) => {
                         view.controller.status_banner =
@@ -1833,6 +1920,44 @@ impl Render for RustyCdRipperView {
                     )
                     .child(
                         div()
+                            .id("btn-net-toggle")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded_md()
+                            .bg(rgb(if self.controller.offline_mode {
+                                btn_bg
+                            } else {
+                                0x0F766E
+                            }))
+                            .text_color(rgb(if self.controller.offline_mode {
+                                fg
+                            } else {
+                                0xFFFFFF
+                            }))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child(if self.controller.offline_mode {
+                                "Offline"
+                            } else {
+                                "Online"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.offline_mode = !this.controller.offline_mode;
+                                this.controller.network_disclosure_acknowledged = true;
+                                this.controller.save_settings();
+                                this.controller.status_banner = if this.controller.offline_mode {
+                                    "Offline mode enabled — zero network connections will be made"
+                                        .into()
+                                } else {
+                                    "Online mode enabled — click Lookup to query MusicBrainz by Disc ID"
+                                        .into()
+                                };
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .px_2()
                             .py_1()
                             .rounded_md()
@@ -2119,9 +2244,17 @@ impl Render for RustyCdRipperView {
                         Some(std::sync::Arc::new(Image::from_bytes(fmt, c.data.clone())))
                     });
 
+                let disc_id_label = self
+                    .controller
+                    .active_snapshot
+                    .as_ref()
+                    .and_then(|s| rcr_core::musicbrainz_disc_id(&s.layout).ok())
+                    .map(|id| format!("Disc ID: {id}"))
+                    .unwrap_or_else(|| "Disc ID: (no disc)".into());
+
                 let mut sidebar = div()
                     .id("scroll-sidebar")
-                    .w(px(290.0))
+                    .w(px(300.0))
                     .min_h_0()
                     .overflow_y_scroll()
                     .p_3()
@@ -2131,7 +2264,8 @@ impl Render for RustyCdRipperView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_base().child("Album & Extraction Settings"));
+                    .child(div().text_base().child("Album & Extraction Settings"))
+                    .child(div().text_xs().text_color(rgb(muted)).child(disc_id_label));
 
                 if let Some(cover_img) = cover_image {
                     sidebar = sidebar.child(
@@ -2530,6 +2664,11 @@ impl Render for RustyCdRipperView {
 
                 // FR-10: Release candidate picker when multiple pressings match (never silently chooses!)
                 if !self.controller.release_candidates.is_empty() {
+                    let active_mbid = self
+                        .controller
+                        .metadata
+                        .as_ref()
+                        .and_then(|m| m.release_mbid.as_deref());
                     let mut picker = div()
                         .p_2()
                         .border_1()
@@ -2542,6 +2681,12 @@ impl Render for RustyCdRipperView {
                             self.controller.release_candidates.len()
                         ));
                     for (ci, cand) in self.controller.release_candidates.iter().enumerate() {
+                        let is_selected = active_mbid == Some(cand.release_mbid.as_str());
+                        let match_tag = if cand.exact_disc_id_match {
+                            "exact"
+                        } else {
+                            "fuzzy"
+                        };
                         let diff_label = cand
                             .max_duration_diff_ms
                             .map(|ms| format!("Δ{}ms", ms))
@@ -2552,8 +2697,9 @@ impl Render for RustyCdRipperView {
                             format!("{} missing", cand.missing_tracks.len())
                         };
                         let label = format!(
-                            "[{}] {} | {}, {} | {} | cat={} | bc={} | disc {}/{} | {}, {}",
+                            "[{}] [{}] {} | {}, {} | {} | cat={} | bc={} | disc {}/{} | {}, {}",
                             ci + 1,
+                            match_tag,
                             cand.title,
                             cand.country.as_deref().unwrap_or("?"),
                             cand.date.as_deref().unwrap_or("?"),
@@ -2565,15 +2711,25 @@ impl Render for RustyCdRipperView {
                             diff_label,
                             missing_label
                         );
+                        let mbid_for_enrich = cand.release_mbid.clone();
                         picker = picker.child(
                             div()
                                 .id(("release-cand", ci))
-                                .px_1()
+                                .cursor_pointer()
+                                .px_2()
+                                .py_1()
+                                .rounded_sm()
+                                .bg(rgb(if is_selected { accent } else { btn_bg }))
+                                .text_color(rgb(if is_selected { 0xFFFFFF } else { fg }))
                                 .border_1()
-                                .border_color(rgb(border))
+                                .border_color(rgb(if is_selected { accent } else { border }))
                                 .child(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.controller.select_release_candidate(ci);
+                                    this.start_background_enrich_release(
+                                        mbid_for_enrich.clone(),
+                                        cx,
+                                    );
                                     cx.notify();
                                 })),
                         );

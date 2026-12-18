@@ -632,6 +632,190 @@ async fn online_fresh_absence_cache_skips_network_and_release_mbid_enriches_genr
     assert_eq!(cand.track_count, 2);
 }
 
+#[tokio::test]
+async fn multidisc_filtering_empty_field_normalization_ranking_isrcs_and_cached_search_lookup() {
+    use rcr_providers::{HttpFetcher, HttpResponse, parse_discid_response_for_disc};
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration as StdDuration;
+
+    struct QueueFetcher {
+        responses: Mutex<VecDeque<Result<HttpResponse, MusicBrainzError>>>,
+        seen_urls: Mutex<Vec<String>>,
+    }
+    impl HttpFetcher for QueueFetcher {
+        fn get<'a>(
+            &'a self,
+            url: &'a str,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<HttpResponse, MusicBrainzError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            self.seen_urls.lock().unwrap().push(url.to_string());
+            let next = self
+                .responses
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| {
+                    Err(MusicBrainzError::Network("unexpected network call".into()))
+                });
+            Box::pin(async move { next })
+        }
+    }
+
+    let layout = golden_two_track_layout();
+    let disc_id = rcr_core::musicbrainz_disc_id(&layout).unwrap();
+
+    // 1. Multi-disc release + empty optional fields + candidate ranking (lowest Δms first!)
+    let payload = format!(
+        r#"{{
+            "releases": [
+                {{
+                    "id": "rel-slower",
+                    "title": "Cosmic Thing",
+                    "country": "US",
+                    "date": "1997",
+                    "barcode": "",
+                    "label-info": [{{"catalog-number": "   ", "label": {{"name": ""}}}}],
+                    "artist-credit": [{{"name": "The B-52's", "joinphrase": "", "artist": {{"id": "a1"}}}}],
+                    "media": [
+                        {{
+                            "position": 1,
+                            "discs": [{{"id": "{disc_id}"}}],
+                            "tracks": [
+                                {{"id": "t1", "position": 1, "title": "Track One", "length": 8500, "recording": {{"id": "r1", "isrcs": ["USWB18900001"]}}}},
+                                {{"id": "t2", "position": 2, "title": "Track Two", "length": 10000, "recording": {{"id": "r2", "isrcs": []}}}}
+                            ]
+                        }},
+                        {{
+                            "position": 2,
+                            "discs": [{{"id": "other-disc-id"}}],
+                            "tracks": [
+                                {{"id": "t3", "position": 1, "title": "Bonus Disc Track", "length": 99999}}
+                            ]
+                        }}
+                    ]
+                }},
+                {{
+                    "id": "rel-exact-timing",
+                    "title": "Cosmic Thing",
+                    "country": "FR",
+                    "date": "1989",
+                    "barcode": "075992585422",
+                    "label-info": [{{"catalog-number": "7599-25854-2", "label": {{"name": "Reprise Records"}}}}],
+                    "artist-credit": [{{"name": "The B-52's", "joinphrase": "", "artist": {{"id": "a1"}}}}],
+                    "media": [
+                        {{
+                            "position": 1,
+                            "discs": [{{"id": "{disc_id}"}}],
+                            "tracks": [
+                                {{"id": "t1b", "position": 1, "title": "Track One", "length": 6000, "recording": {{"id": "r1b", "isrcs": ["USWB18900001"]}}}},
+                                {{"id": "t2b", "position": 2, "title": "Track Two", "length": 6000, "recording": {{"id": "r2b", "isrcs": ["USWB18900002"]}}}}
+                            ]
+                        }}
+                    ]
+                }}
+            ]
+        }}"#
+    );
+
+    let parsed = parse_discid_response_for_disc(&payload, &layout, true, Some(&disc_id)).unwrap();
+    // Disc 2 of rel-slower was filtered out because Disc 1 matched the exact queried disc_id!
+    assert_eq!(parsed.len(), 2);
+    // Closest duration match (0ms diff) is ranked FIRST; slower (2500ms diff) second!
+    assert_eq!(parsed[0].release_mbid, "rel-exact-timing");
+    assert_eq!(parsed[0].max_duration_diff_ms, Some(0));
+    assert_eq!(parsed[0].metadata.tracks[0].isrc.value, "USWB18900001");
+    assert_eq!(parsed[0].metadata.tracks[1].isrc.value, "USWB18900002");
+
+    assert_eq!(parsed[1].release_mbid, "rel-slower");
+    assert_eq!(parsed[1].medium_position, 1);
+    assert_eq!(parsed[1].medium_count, 2);
+    // Empty/whitespace optional strings normalized to None!
+    assert_eq!(parsed[1].barcode, None);
+    assert_eq!(parsed[1].catalog_number, None);
+    assert_eq!(parsed[1].label, None);
+
+    // 2. Live lookup requests `+isrcs` and caches fuzzy TOC + barcode search for offline reuse!
+    let cache = ProviderCache::open_in_memory().unwrap();
+    let fetcher = Arc::new(QueueFetcher {
+        responses: Mutex::new(VecDeque::from(vec![
+            // Exact discid 404 -> fuzzy TOC 200
+            Ok(HttpResponse {
+                status: 404,
+                body: "{}".into(),
+                retry_after_secs: None,
+            }),
+            Ok(HttpResponse {
+                status: 200,
+                body: payload.clone(),
+                retry_after_secs: None,
+            }),
+            // Barcode search 200
+            Ok(HttpResponse {
+                status: 200,
+                body: payload,
+                retry_after_secs: None,
+            }),
+        ])),
+        seen_urls: Mutex::new(Vec::new()),
+    });
+
+    let online = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        fetcher.clone(),
+        false,
+        StdDuration::from_millis(1),
+        StdDuration::from_millis(1),
+    );
+    let fuzzy = online.lookup_disc(&layout, Some(&cache)).await.unwrap();
+    assert!(fuzzy.fuzzy_toc_fallback);
+    assert!(fuzzy.requires_user_selection);
+    assert!(!fuzzy.from_cache);
+
+    let bc_online = online
+        .lookup_by_barcode_cached("075992585422", &layout, Some(&cache))
+        .await
+        .unwrap();
+    assert!(!bc_online.from_cache);
+    assert!(bc_online.candidates.len() >= 2);
+
+    {
+        let urls = fetcher.seen_urls.lock().unwrap();
+        assert!(urls[0].contains("+isrcs"), "discid URL must request +isrcs");
+        assert!(
+            urls[1].contains("+isrcs"),
+            "fuzzy TOC URL must request +isrcs"
+        );
+        assert_eq!(urls.len(), 3);
+    }
+
+    // 3. Offline client serves BOTH cached fuzzy TOC and cached barcode search with ZERO network calls!
+    let offline = MusicBrainzClient::with_fetcher(
+        "https://musicbrainz.test/ws/2",
+        fetcher.clone(),
+        true,
+        StdDuration::from_millis(1),
+        StdDuration::from_millis(1),
+    );
+    let fuzzy_offline = offline.lookup_disc(&layout, Some(&cache)).await.unwrap();
+    assert!(fuzzy_offline.from_cache);
+    assert!(fuzzy_offline.fuzzy_toc_fallback);
+    assert!(!fuzzy_offline.candidates.is_empty());
+
+    let bc_offline = offline
+        .lookup_by_barcode_cached("075992585422", &layout, Some(&cache))
+        .await
+        .unwrap();
+    assert!(bc_offline.from_cache);
+    assert!(!bc_offline.candidates.is_empty());
+    assert_eq!(fetcher.seen_urls.lock().unwrap().len(), 3);
+}
+
 proptest::proptest! {
     #[test]
     fn accuraterip_and_musicbrainz_parsers_never_panic_on_fuzz_inputs(

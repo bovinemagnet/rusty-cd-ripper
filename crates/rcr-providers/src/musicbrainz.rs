@@ -193,7 +193,8 @@ impl MusicBrainzClient {
         if let Some(c) = cache {
             match c.get("musicbrainz", &cache_key, now, self.offline)? {
                 CacheLookup::Fresh(CachedEntryKind::Hit(json)) => {
-                    let parsed = parse_discid_response(&json, layout, true)?;
+                    let parsed =
+                        parse_discid_response_for_disc(&json, layout, true, Some(&disc_id))?;
                     return Ok(LookupOutcome {
                         requires_user_selection: parsed.len() > 1,
                         candidates: parsed,
@@ -203,7 +204,8 @@ impl MusicBrainzClient {
                     });
                 }
                 CacheLookup::StaleOffline(CachedEntryKind::Hit(json)) => {
-                    let parsed = parse_discid_response(&json, layout, true)?;
+                    let parsed =
+                        parse_discid_response_for_disc(&json, layout, true, Some(&disc_id))?;
                     return Ok(LookupOutcome {
                         requires_user_selection: parsed.len() > 1,
                         candidates: parsed,
@@ -213,6 +215,31 @@ impl MusicBrainzClient {
                     });
                 }
                 CacheLookup::Fresh(CachedEntryKind::Absence) => {
+                    // Exact discid was recently a 404 — check cached fuzzy TOC before returning empty.
+                    let toc_cache_key = format!("toc:{toc_param}");
+                    match c.get("musicbrainz", &toc_cache_key, now, self.offline)? {
+                        CacheLookup::Fresh(CachedEntryKind::Hit(json)) => {
+                            let parsed = parse_discid_response(&json, layout, false)?;
+                            return Ok(LookupOutcome {
+                                requires_user_selection: parsed.len() > 1,
+                                candidates: parsed,
+                                from_cache: true,
+                                stale_offline: false,
+                                fuzzy_toc_fallback: true,
+                            });
+                        }
+                        CacheLookup::StaleOffline(CachedEntryKind::Hit(json)) => {
+                            let parsed = parse_discid_response(&json, layout, false)?;
+                            return Ok(LookupOutcome {
+                                requires_user_selection: parsed.len() > 1,
+                                candidates: parsed,
+                                from_cache: true,
+                                stale_offline: true,
+                                fuzzy_toc_fallback: true,
+                            });
+                        }
+                        _ => {}
+                    }
                     // Honor the 1-hour absence TTL online AND offline (ADR-06) to avoid hammering MusicBrainz for 404 discs.
                     return Ok(LookupOutcome {
                         candidates: Vec::new(),
@@ -223,6 +250,21 @@ impl MusicBrainzClient {
                     });
                 }
                 CacheLookup::StaleOffline(CachedEntryKind::Absence) => {
+                    let toc_cache_key = format!("toc:{toc_param}");
+                    if let Ok(
+                        CacheLookup::Fresh(CachedEntryKind::Hit(json))
+                        | CacheLookup::StaleOffline(CachedEntryKind::Hit(json)),
+                    ) = c.get("musicbrainz", &toc_cache_key, now, self.offline)
+                    {
+                        let parsed = parse_discid_response(&json, layout, false)?;
+                        return Ok(LookupOutcome {
+                            requires_user_selection: parsed.len() > 1,
+                            candidates: parsed,
+                            from_cache: true,
+                            stale_offline: true,
+                            fuzzy_toc_fallback: true,
+                        });
+                    }
                     return Ok(LookupOutcome {
                         candidates: Vec::new(),
                         from_cache: true,
@@ -240,7 +282,7 @@ impl MusicBrainzClient {
         }
 
         let exact_url = format!(
-            "{}/discid/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups+genres",
+            "{}/discid/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups+genres+isrcs",
             self.base_url, disc_id
         );
         match self.get_with_retry(&exact_url).await? {
@@ -248,7 +290,8 @@ impl MusicBrainzClient {
                 if let Some(c) = cache {
                     let _ = c.put_hit("musicbrainz", &cache_key, &body, Utc::now());
                 }
-                let candidates = parse_discid_response(&body, layout, true)?;
+                let candidates =
+                    parse_discid_response_for_disc(&body, layout, true, Some(&disc_id))?;
                 Ok(LookupOutcome {
                     requires_user_selection: candidates.len() > 1,
                     candidates,
@@ -262,13 +305,17 @@ impl MusicBrainzClient {
                 if let Some(c) = cache {
                     let _ = c.put_absence("musicbrainz", &cache_key, Utc::now());
                 }
+                let toc_cache_key = format!("toc:{toc_param}");
                 let encoded_toc = toc_param.replace(' ', "+");
                 let fuzzy_url = format!(
-                    "{}/discid/{}?toc={}&fmt=json&inc=recordings+artist-credits+labels+release-groups+genres",
+                    "{}/discid/{}?toc={}&fmt=json&inc=recordings+artist-credits+labels+release-groups+genres+isrcs",
                     self.base_url, disc_id, encoded_toc
                 );
                 match self.get_with_retry(&fuzzy_url).await? {
                     Some(body) => {
+                        if let Some(c) = cache {
+                            let _ = c.put_hit("musicbrainz", &toc_cache_key, &body, Utc::now());
+                        }
                         let candidates = parse_discid_response(&body, layout, false)?;
                         Ok(LookupOutcome {
                             requires_user_selection: candidates.len() > 1,
@@ -278,13 +325,18 @@ impl MusicBrainzClient {
                             fuzzy_toc_fallback: true,
                         })
                     }
-                    None => Ok(LookupOutcome {
-                        candidates: Vec::new(),
-                        from_cache: false,
-                        stale_offline: false,
-                        fuzzy_toc_fallback: true,
-                        requires_user_selection: false,
-                    }),
+                    None => {
+                        if let Some(c) = cache {
+                            let _ = c.put_absence("musicbrainz", &toc_cache_key, Utc::now());
+                        }
+                        Ok(LookupOutcome {
+                            candidates: Vec::new(),
+                            from_cache: false,
+                            stale_offline: false,
+                            fuzzy_toc_fallback: true,
+                            requires_user_selection: false,
+                        })
+                    }
                 }
             }
         }
@@ -316,7 +368,7 @@ impl MusicBrainzClient {
             return Err(MusicBrainzError::OfflineMode);
         }
         let url = format!(
-            "{}/release/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups+genres+artist-rels",
+            "{}/release/{}?fmt=json&inc=recordings+artist-credits+labels+release-groups+genres+isrcs+artist-rels",
             self.base_url, release_mbid
         );
         match self.get_with_retry(&url).await? {
@@ -348,11 +400,21 @@ impl MusicBrainzClient {
         barcode: &str,
         layout: &DiscLayout,
     ) -> Result<LookupOutcome, MusicBrainzError> {
+        self.lookup_by_barcode_cached(barcode, layout, None).await
+    }
+
+    /// Look up releases by UPC/EAN barcode using an optional local SQLite cache (FR-10, ADR-06).
+    pub async fn lookup_by_barcode_cached(
+        &self,
+        barcode: &str,
+        layout: &DiscLayout,
+        cache: Option<&ProviderCache>,
+    ) -> Result<LookupOutcome, MusicBrainzError> {
         let cleaned: String = barcode
             .chars()
             .filter(|c| c.is_ascii_alphanumeric())
             .collect();
-        self.search_releases(&format!("barcode:{cleaned}"), layout)
+        self.search_releases_cached(&format!("barcode:{cleaned}"), layout, cache)
             .await
     }
 
@@ -363,32 +425,81 @@ impl MusicBrainzClient {
         query: &str,
         layout: &DiscLayout,
     ) -> Result<LookupOutcome, MusicBrainzError> {
+        self.search_releases_cached(query, layout, None).await
+    }
+
+    /// Search releases by barcode or free-text artist/title with optional local cache support (FR-10, ADR-06).
+    pub async fn search_releases_cached(
+        &self,
+        query: &str,
+        layout: &DiscLayout,
+        cache: Option<&ProviderCache>,
+    ) -> Result<LookupOutcome, MusicBrainzError> {
+        let trimmed = query.trim();
+        let cache_key = format!("search:{}", trimmed.to_ascii_lowercase());
+        let now = Utc::now();
+
+        if let Some(c) = cache {
+            match c.get("musicbrainz", &cache_key, now, self.offline)? {
+                CacheLookup::Fresh(CachedEntryKind::Hit(json)) => {
+                    let raw_candidates = parse_discid_response(&json, layout, false)?;
+                    let enriched = self.enrich_candidates(raw_candidates, layout, cache).await;
+                    return Ok(LookupOutcome {
+                        requires_user_selection: enriched.len() > 1,
+                        candidates: enriched,
+                        from_cache: true,
+                        stale_offline: false,
+                        fuzzy_toc_fallback: false,
+                    });
+                }
+                CacheLookup::StaleOffline(CachedEntryKind::Hit(json)) => {
+                    let raw_candidates = parse_discid_response(&json, layout, false)?;
+                    let enriched = self.enrich_candidates(raw_candidates, layout, cache).await;
+                    return Ok(LookupOutcome {
+                        requires_user_selection: enriched.len() > 1,
+                        candidates: enriched,
+                        from_cache: true,
+                        stale_offline: true,
+                        fuzzy_toc_fallback: false,
+                    });
+                }
+                CacheLookup::Fresh(CachedEntryKind::Absence) => {
+                    return Ok(LookupOutcome {
+                        candidates: Vec::new(),
+                        from_cache: true,
+                        stale_offline: false,
+                        fuzzy_toc_fallback: false,
+                        requires_user_selection: false,
+                    });
+                }
+                CacheLookup::StaleOffline(CachedEntryKind::Absence) => {
+                    return Ok(LookupOutcome {
+                        candidates: Vec::new(),
+                        from_cache: true,
+                        stale_offline: true,
+                        fuzzy_toc_fallback: false,
+                        requires_user_selection: false,
+                    });
+                }
+                CacheLookup::Miss => {}
+            }
+        }
+
         if self.offline {
             return Err(MusicBrainzError::OfflineMode);
         }
-        let encoded = url_encode_simple(query);
+        let encoded = url_encode_simple(trimmed);
         let url = format!(
             "{}/release/?query={encoded}&fmt=json&limit=10",
             self.base_url
         );
         match self.get_with_retry(&url).await? {
             Some(body) => {
-                let raw_candidates = parse_discid_response(&body, layout, false)?;
-                let mut enriched = Vec::with_capacity(raw_candidates.len());
-                let mut followup_count = 0usize;
-                for cand in raw_candidates {
-                    if cand.track_count == 0 && followup_count < 5 {
-                        followup_count += 1;
-                        if let Ok(Some(full)) = self
-                            .lookup_release_by_mbid(&cand.release_mbid, layout, None)
-                            .await
-                        {
-                            enriched.push(full);
-                            continue;
-                        }
-                    }
-                    enriched.push(cand);
+                if let Some(c) = cache {
+                    let _ = c.put_hit("musicbrainz", &cache_key, &body, Utc::now());
                 }
+                let raw_candidates = parse_discid_response(&body, layout, false)?;
+                let enriched = self.enrich_candidates(raw_candidates, layout, cache).await;
                 Ok(LookupOutcome {
                     requires_user_selection: enriched.len() > 1,
                     candidates: enriched,
@@ -397,14 +508,44 @@ impl MusicBrainzClient {
                     fuzzy_toc_fallback: false,
                 })
             }
-            None => Ok(LookupOutcome {
-                candidates: Vec::new(),
-                from_cache: false,
-                stale_offline: false,
-                fuzzy_toc_fallback: false,
-                requires_user_selection: false,
-            }),
+            None => {
+                if let Some(c) = cache {
+                    let _ = c.put_absence("musicbrainz", &cache_key, Utc::now());
+                }
+                Ok(LookupOutcome {
+                    candidates: Vec::new(),
+                    from_cache: false,
+                    stale_offline: false,
+                    fuzzy_toc_fallback: false,
+                    requires_user_selection: false,
+                })
+            }
         }
+    }
+
+    async fn enrich_candidates(
+        &self,
+        raw_candidates: Vec<ReleaseCandidate>,
+        layout: &DiscLayout,
+        cache: Option<&ProviderCache>,
+    ) -> Vec<ReleaseCandidate> {
+        let mut enriched = Vec::with_capacity(raw_candidates.len());
+        let mut followup_count = 0usize;
+        for cand in raw_candidates {
+            if cand.track_count == 0 && followup_count < 5 {
+                followup_count += 1;
+                if let Ok(Some(full)) = self
+                    .lookup_release_by_mbid(&cand.release_mbid, layout, cache)
+                    .await
+                {
+                    enriched.push(full);
+                    continue;
+                }
+            }
+            enriched.push(cand);
+        }
+        sort_release_candidates(&mut enriched);
+        enriched
     }
 
     async fn get_with_retry(&self, url: &str) -> Result<Option<String>, MusicBrainzError> {
@@ -531,7 +672,14 @@ struct MbMedium {
     #[serde(default = "default_one")]
     position: u16,
     #[serde(default)]
+    discs: Vec<MbDiscRef>,
+    #[serde(default)]
     tracks: Vec<MbTrack>,
+}
+
+#[derive(Debug, Deserialize)]
+struct MbDiscRef {
+    id: String,
 }
 
 fn default_one() -> u16 {
@@ -618,6 +766,32 @@ fn map_credits(raw: &[MbArtistCredit]) -> Vec<ArtistCredit> {
         .collect()
 }
 
+fn normalize_opt_str(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+fn sort_release_candidates(candidates: &mut [ReleaseCandidate]) {
+    candidates.sort_by(|a, b| {
+        b.exact_disc_id_match
+            .cmp(&a.exact_disc_id_match)
+            .then_with(|| a.missing_tracks.len().cmp(&b.missing_tracks.len()))
+            .then_with(|| {
+                a.max_duration_diff_ms
+                    .unwrap_or(i64::MAX)
+                    .cmp(&b.max_duration_diff_ms.unwrap_or(i64::MAX))
+            })
+            .then_with(|| {
+                a.date
+                    .as_deref()
+                    .unwrap_or("9999")
+                    .cmp(b.date.as_deref().unwrap_or("9999"))
+            })
+            .then_with(|| a.release_mbid.cmp(&b.release_mbid))
+    });
+}
+
 pub fn parse_single_release_response(
     json: &str,
     layout: &DiscLayout,
@@ -625,7 +799,12 @@ pub fn parse_single_release_response(
 ) -> Result<Vec<ReleaseCandidate>, MusicBrainzError> {
     let rel: MbRelease =
         serde_json::from_str(json).map_err(|e| MusicBrainzError::Parse(e.to_string()))?;
-    Ok(parse_releases_vec(vec![rel], layout, exact_disc_id_match))
+    Ok(parse_releases_vec(
+        vec![rel],
+        layout,
+        exact_disc_id_match,
+        None,
+    ))
 }
 
 pub fn parse_discid_response(
@@ -633,12 +812,22 @@ pub fn parse_discid_response(
     layout: &DiscLayout,
     exact_disc_id_match: bool,
 ) -> Result<Vec<ReleaseCandidate>, MusicBrainzError> {
+    parse_discid_response_for_disc(json, layout, exact_disc_id_match, None)
+}
+
+pub fn parse_discid_response_for_disc(
+    json: &str,
+    layout: &DiscLayout,
+    exact_disc_id_match: bool,
+    queried_disc_id: Option<&str>,
+) -> Result<Vec<ReleaseCandidate>, MusicBrainzError> {
     let resp: MbDiscResponse =
         serde_json::from_str(json).map_err(|e| MusicBrainzError::Parse(e.to_string()))?;
     Ok(parse_releases_vec(
         resp.releases,
         layout,
         exact_disc_id_match,
+        queried_disc_id,
     ))
 }
 
@@ -646,6 +835,7 @@ fn parse_releases_vec(
     releases: Vec<MbRelease>,
     layout: &DiscLayout,
     exact_disc_id_match: bool,
+    queried_disc_id: Option<&str>,
 ) -> Vec<ReleaseCandidate> {
     let mut out = Vec::new();
     let physical_track_count = layout.audio_tracks.len();
@@ -663,20 +853,34 @@ fn parse_releases_vec(
             .label_info
             .first()
             .and_then(|l| l.label.as_ref())
-            .map(|l| l.name.clone());
+            .and_then(|l| normalize_opt_str(Some(l.name.as_str())));
         let catalog_number = rel
             .label_info
             .first()
-            .and_then(|l| l.catalog_number.clone());
+            .and_then(|l| normalize_opt_str(l.catalog_number.as_deref()));
+        let country = normalize_opt_str(rel.country.as_deref());
+        let date = normalize_opt_str(rel.date.as_deref());
+        let barcode = normalize_opt_str(rel.barcode.as_deref());
         let original_date = rel
             .release_group
             .as_ref()
-            .and_then(|rg| rg.first_release_date.clone())
+            .and_then(|rg| normalize_opt_str(rg.first_release_date.as_deref()))
             .unwrap_or_default();
         let medium_count = rel.media.len().max(1) as u16;
 
         let media_list: Vec<&MbMedium> = if rel.media.is_empty() {
             Vec::new()
+        } else if let Some(target_disc_id) = queried_disc_id.filter(|_| exact_disc_id_match) {
+            let matching: Vec<&MbMedium> = rel
+                .media
+                .iter()
+                .filter(|m| m.discs.iter().any(|d| d.id == target_disc_id))
+                .collect();
+            if matching.is_empty() {
+                rel.media.iter().collect()
+            } else {
+                matching
+            }
         } else {
             rel.media.iter().collect()
         };
@@ -688,13 +892,13 @@ fn parse_releases_vec(
             meta.album = EditableField::from_provider(&rel.title);
             meta.album_artist = EditableField::from_provider(&album_artist_str);
             meta.album_artist_credits = album_credits;
-            meta.release_date = EditableField::from_provider(rel.date.clone().unwrap_or_default());
+            meta.release_date = EditableField::from_provider(date.clone().unwrap_or_default());
             meta.original_date = EditableField::from_provider(original_date);
             meta.genre = EditableField::from_provider(&genre_str);
             meta.is_compilation = is_compilation;
-            meta.country = rel.country.clone();
+            meta.country = country.clone();
             meta.catalog_number = catalog_number.clone();
-            meta.barcode = rel.barcode.clone();
+            meta.barcode = barcode.clone();
             meta.label = label.clone();
             meta.release_mbid = Some(rel.id.clone());
 
@@ -702,10 +906,10 @@ fn parse_releases_vec(
                 release_mbid: rel.id,
                 title: rel.title,
                 artist: album_artist_str,
-                country: rel.country,
-                date: rel.date,
+                country,
+                date,
                 catalog_number,
-                barcode: rel.barcode,
+                barcode,
                 label,
                 medium_position: 1,
                 medium_count,
@@ -763,7 +967,7 @@ fn parse_releases_vec(
                 album: EditableField::from_provider(&rel.title),
                 album_artist: EditableField::from_provider(&album_artist_str),
                 album_artist_credits: album_credits.clone(),
-                release_date: EditableField::from_provider(rel.date.clone().unwrap_or_default()),
+                release_date: EditableField::from_provider(date.clone().unwrap_or_default()),
                 original_date: EditableField::from_provider(&original_date),
                 genre: EditableField::from_provider(&genre_str),
                 disc_number: med.position.max(1),
@@ -773,9 +977,9 @@ fn parse_releases_vec(
                         .iter()
                         .any(|t| t.artist.value != album_artist_str),
                 edition_suffix: None,
-                country: rel.country.clone(),
+                country: country.clone(),
                 catalog_number: catalog_number.clone(),
-                barcode: rel.barcode.clone(),
+                barcode: barcode.clone(),
                 label: label.clone(),
                 release_mbid: Some(rel.id.clone()),
                 medium_position: Some(med.position),
@@ -787,10 +991,10 @@ fn parse_releases_vec(
                 release_mbid: rel.id.clone(),
                 title: rel.title.clone(),
                 artist: album_artist_str.clone(),
-                country: rel.country.clone(),
-                date: rel.date.clone(),
+                country: country.clone(),
+                date: date.clone(),
                 catalog_number: catalog_number.clone(),
-                barcode: rel.barcode.clone(),
+                barcode: barcode.clone(),
                 label: label.clone(),
                 medium_position: med.position,
                 medium_count,
@@ -803,6 +1007,7 @@ fn parse_releases_vec(
         }
     }
 
+    sort_release_candidates(&mut out);
     out
 }
 

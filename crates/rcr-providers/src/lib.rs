@@ -21,5 +21,5 @@ pub use coverart::{
 pub use musicbrainz::{
     DEFAULT_MB_BASE_URL, DEFAULT_USER_AGENT, HttpFetcher, HttpResponse, LookupOutcome,
     MusicBrainzClient, MusicBrainzError, ReqwestFetcher, SerialRateLimiter, parse_discid_response,
-    parse_single_release_response,
+    parse_discid_response_for_disc, parse_single_release_response,
 };

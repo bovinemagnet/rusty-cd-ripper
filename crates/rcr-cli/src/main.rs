@@ -775,9 +775,9 @@ fn run(cli: Cli) -> u8 {
             };
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             let lookup_res = if let Some(ref bc) = barcode {
-                rt.block_on(client.lookup_by_barcode(bc, &snap.layout))
+                rt.block_on(client.lookup_by_barcode_cached(bc, &snap.layout, cache.as_ref()))
             } else if let Some(ref q) = query {
-                rt.block_on(client.search_releases(q, &snap.layout))
+                rt.block_on(client.search_releases_cached(q, &snap.layout, cache.as_ref()))
             } else {
                 rt.block_on(client.lookup_disc(&snap.layout, cache.as_ref()))
             };
@@ -798,17 +798,31 @@ fn run(cli: Cli) -> u8 {
                             );
                         }
                         for (i, c) in outcome.candidates.iter().enumerate() {
+                            let match_kind = if c.exact_disc_id_match {
+                                "exact"
+                            } else {
+                                "fuzzy"
+                            };
+                            let diff = c
+                                .max_duration_diff_ms
+                                .map(|ms| format!("Δ{ms}ms"))
+                                .unwrap_or_else(|| "Δ?".into());
                             println!(
-                                "  [{}] {} — {} ({}, {}, cat={}, barcode={}, disc {}/{})",
+                                "  [{}] [{}] {} — {} ({}, {}, {}, cat={}, barcode={}, disc {}/{}, {}, missing={}, mbid={})",
                                 i + 1,
+                                match_kind,
                                 c.artist,
                                 c.title,
                                 c.country.as_deref().unwrap_or("?"),
                                 c.date.as_deref().unwrap_or("?"),
+                                c.label.as_deref().unwrap_or("n/a"),
                                 c.catalog_number.as_deref().unwrap_or("n/a"),
                                 c.barcode.as_deref().unwrap_or("n/a"),
                                 c.medium_position,
-                                c.medium_count
+                                c.medium_count,
+                                diff,
+                                c.missing_tracks.len(),
+                                c.release_mbid
                             );
                         }
                     }
