@@ -374,6 +374,11 @@ fn desktop_first_run_roots_scale_screen_cycle_and_cache_clear_keep_audio_and_his
     assert_eq!(counts.file_checked, 2);
     assert_eq!(counts.unresolved_or_interrupted, 0);
 
+    // Listening advice analyzes both archived tracks without touching the drive (PRD §8 #2)
+    let advice = ctrl.analyze_last_archive_listening_advice().unwrap();
+    assert_eq!(advice.len(), 2);
+    assert!(advice[0].1.peak_sample > 0);
+
     // Manual offset persists in SQLite and NEVER qualifies an unqualified drive (FR-03, ADR-03)
     ctrl.active_profile.as_mut().unwrap().caps.cache_policy = rcr_core::CachePolicy::Unknown;
     ctrl.set_manual_offset(6).unwrap();

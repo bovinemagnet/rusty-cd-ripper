@@ -1,5 +1,6 @@
 //! Pure domain types, addressing, layout validation, evidence reduction, checksums, and manifest schemas.
 
+pub mod cdtext;
 pub mod checksum;
 pub mod discid;
 pub mod drive;
@@ -13,6 +14,7 @@ pub mod profile;
 pub mod toc;
 pub mod units;
 
+pub use cdtext::{CdTextData, cdtext_crc16, encode_cdtext_pack, parse_cdtext_bytes};
 pub use checksum::{
     AR_FIRST_TRACK_SKIP_FRAMES, AR_LAST_TRACK_SKIP_FRAMES, AccurateRipCalculator,
     AccurateRipChecksums, StreamingSha256, compute_accuraterip, sha256_hex,
@@ -39,9 +41,9 @@ pub use fixture::{
 pub use manifest::{
     AccurateRipManifest, AccurateRipStatus, ApplicationManifest, ArtifactManifest, DiscManifest,
     DriveManifest, ExtractionManifest, FileRecheckStatus, FileValidationOutcome,
-    MANIFEST_SCHEMA_VERSION, ManifestError, POLICY_VERSION, ReverificationEntry,
-    ReverificationRecord, RipManifestV1, SelectionManifest, SettingsManifest, TrackManifest,
-    render_text_report,
+    MANIFEST_SCHEMA_VERSION, ManifestComparison, ManifestError, POLICY_VERSION,
+    ReverificationEntry, ReverificationRecord, RipManifestV1, SelectionManifest, SettingsManifest,
+    TrackComparison, TrackComparisonStatus, TrackManifest, compare_manifests, render_text_report,
 };
 pub use metadata::{
     AlbumMetadata, ArtistCredit, CoverArt, EditableField, ReleaseCandidate, TrackMetadata,

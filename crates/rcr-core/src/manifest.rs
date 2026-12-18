@@ -300,6 +300,100 @@ impl RipManifestV1 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrackComparisonStatus {
+    IdenticalPcm,
+    PcmMismatch,
+    LengthMismatch,
+    MissingInLeft,
+    MissingInRight,
+    UnresolvedPcm,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackComparison {
+    pub track_number: TrackNumber,
+    pub status: TrackComparisonStatus,
+    pub left_frames: Option<u64>,
+    pub right_frames: Option<u64>,
+    pub left_pcm_sha256: Option<String>,
+    pub right_pcm_sha256: Option<String>,
+}
+
+/// Drive-to-drive / rip-to-rip comparison summary between two Manifest v1 files (PRD §7 & §8 #4).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManifestComparison {
+    pub left_drive: String,
+    pub right_drive: String,
+    pub left_disc_id: String,
+    pub right_disc_id: String,
+    pub all_tracks_identical_pcm: bool,
+    pub tracks: Vec<TrackComparison>,
+}
+
+pub fn compare_manifests(left: &RipManifestV1, right: &RipManifestV1) -> ManifestComparison {
+    let mut track_nums: BTreeSet<TrackNumber> = BTreeSet::new();
+    for t in &left.tracks {
+        track_nums.insert(t.number);
+    }
+    for t in &right.tracks {
+        track_nums.insert(t.number);
+    }
+
+    let mut tracks = Vec::with_capacity(track_nums.len());
+    for tn in track_nums {
+        let lt = left.tracks.iter().find(|t| t.number == tn);
+        let rt = right.tracks.iter().find(|t| t.number == tn);
+        let status = match (lt, rt) {
+            (None, Some(_)) => TrackComparisonStatus::MissingInLeft,
+            (Some(_), None) => TrackComparisonStatus::MissingInRight,
+            (Some(a), Some(b)) => {
+                if a.frames != b.frames {
+                    TrackComparisonStatus::LengthMismatch
+                } else {
+                    match (&a.pcm_sha256, &b.pcm_sha256) {
+                        (Some(sa), Some(sb)) if sa == sb => TrackComparisonStatus::IdenticalPcm,
+                        (Some(_), Some(_)) => TrackComparisonStatus::PcmMismatch,
+                        _ => TrackComparisonStatus::UnresolvedPcm,
+                    }
+                }
+            }
+            (None, None) => unreachable!(),
+        };
+        tracks.push(TrackComparison {
+            track_number: tn,
+            status,
+            left_frames: lt.map(|t| t.frames),
+            right_frames: rt.map(|t| t.frames),
+            left_pcm_sha256: lt.and_then(|t| t.pcm_sha256.clone()),
+            right_pcm_sha256: rt.and_then(|t| t.pcm_sha256.clone()),
+        });
+    }
+
+    let all_tracks_identical_pcm = !tracks.is_empty()
+        && tracks
+            .iter()
+            .all(|t| t.status == TrackComparisonStatus::IdenticalPcm);
+
+    ManifestComparison {
+        left_drive: format!(
+            "{} {} (FW {})",
+            left.drive.vendor, left.drive.model, left.drive.firmware
+        ),
+        right_drive: format!(
+            "{} {} (FW {})",
+            right.drive.vendor, right.drive.model, right.drive.firmware
+        ),
+        left_disc_id: left.disc.music_brainz_disc_id.clone(),
+        right_disc_id: right.disc.music_brainz_disc_id.clone(),
+        all_tracks_identical_pcm,
+        tracks,
+    }
+}
+
 fn validate_sha256_hex(s: &str) -> Result<(), ManifestError> {
     if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
@@ -633,5 +727,29 @@ mod tests {
             bad_maj.validate(),
             Err(ManifestError::UnsupportedMajorVersion(_))
         ));
+    }
+
+    #[test]
+    fn compare_manifests_distinguishes_identical_pcm_mismatch_and_missing_tracks() {
+        let m1 = sample_manifest();
+        let m2 = sample_manifest();
+        let same = compare_manifests(&m1, &m2);
+        assert!(same.all_tracks_identical_pcm);
+        assert_eq!(same.tracks[0].status, TrackComparisonStatus::IdenticalPcm);
+
+        let mut m3 = sample_manifest();
+        m3.tracks[0].pcm_sha256 = Some(crate::GOLDEN_TRACK2_SHA256.into());
+        let diff = compare_manifests(&m1, &m3);
+        assert!(!diff.all_tracks_identical_pcm);
+        assert_eq!(diff.tracks[0].status, TrackComparisonStatus::PcmMismatch);
+
+        let mut m4 = sample_manifest();
+        m4.tracks.clear();
+        let missing = compare_manifests(&m1, &m4);
+        assert!(!missing.all_tracks_identical_pcm);
+        assert_eq!(
+            missing.tracks[0].status,
+            TrackComparisonStatus::MissingInRight
+        );
     }
 }

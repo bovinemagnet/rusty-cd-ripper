@@ -4,8 +4,8 @@ use rcr_app::{AppError, Journal, RipRequest, RipService};
 use rcr_audio::{AudioCodec, Mp3Preset, analyze_lossless_file_listening_advice};
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
-    OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, musicbrainz_disc_id,
-    render_text_report,
+    OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, compare_manifests,
+    musicbrainz_disc_id, render_text_report,
 };
 use rcr_drive::{
     ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
@@ -273,6 +273,13 @@ enum Commands {
     /// Run non-destructive listening-advice analysis (peak, clipping, clicks, dropouts) on an archived FLAC/WAV file (PRD §8 #2).
     Analyze {
         file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare two album.rip.json manifests track-by-track (e.g. drive-to-drive verification, PRD §7 & §8 #4).
+    Compare {
+        left: PathBuf,
+        right: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -963,6 +970,54 @@ fn run(cli: Cli) -> u8 {
                 EXIT_IO_FAILURE
             }
         },
+
+        Commands::Compare { left, right, json } => {
+            let load = |p: &Path| -> Result<RipManifestV1, String> {
+                let raw =
+                    std::fs::read_to_string(p).map_err(|e| format!("{}: {e}", p.display()))?;
+                let m: RipManifestV1 =
+                    serde_json::from_str(&raw).map_err(|e| format!("{}: {e}", p.display()))?;
+                m.validate().map_err(|e| format!("{}: {e}", p.display()))?;
+                Ok(m)
+            };
+            let lm = match load(&left) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            let rm = match load(&right) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            let cmp = compare_manifests(&lm, &rm);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&cmp).unwrap());
+            } else {
+                println!(
+                    "Comparing {} vs {} (all_tracks_identical_pcm={}):",
+                    cmp.left_drive, cmp.right_drive, cmp.all_tracks_identical_pcm
+                );
+                for t in &cmp.tracks {
+                    println!(
+                        "  Track {:02}: {:?} (frames {:?} vs {:?})",
+                        t.track_number.get(),
+                        t.status,
+                        t.left_frames,
+                        t.right_frames
+                    );
+                }
+            }
+            if cmp.all_tracks_identical_pcm {
+                EXIT_OK
+            } else {
+                EXIT_INTEGRITY_OR_REFERENCE_CONFLICT
+            }
+        }
     }
 }
 

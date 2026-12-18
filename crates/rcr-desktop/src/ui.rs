@@ -787,6 +787,25 @@ impl RustyCdRipperView {
                     )
                     .child(
                         div()
+                            .id("btn-review-advice")
+                            .px_3()
+                            .py_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(border))
+                            .child("Run Listening Advice")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(e) =
+                                    this.controller.analyze_last_archive_listening_advice()
+                                {
+                                    this.controller.status_banner =
+                                        format!("Listening advice unavailable: {e}");
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        div()
                             .id("btn-review-open-folder")
                             .px_3()
                             .py_1()
@@ -850,6 +869,29 @@ impl RustyCdRipperView {
                 exp_box = exp_box.child(format!("  • {line}"));
             }
             panel = panel.child(exp_box);
+        }
+
+        if !self.controller.last_listening_advice.is_empty() {
+            let mut adv_box = div()
+                .p_3()
+                .bg(rgb(surface))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child("Listening Advice (advisory only — mastering defects can exist on a perfect rip):");
+            for (tn, rep) in &self.controller.last_listening_advice {
+                adv_box = adv_box.child(format!(
+                    "  Track {:02} — Peak: {} | Clipped runs: {} | Clicks: {} | Dropouts: {}",
+                    tn.get(),
+                    rep.peak_percent,
+                    rep.clipped_runs.len(),
+                    rep.click_events.len(),
+                    rep.dropout_runs.len()
+                ));
+            }
+            panel = panel.child(adv_box);
         }
 
         if let Some(ref rev) = self.controller.last_reverification {

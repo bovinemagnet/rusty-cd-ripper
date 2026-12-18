@@ -189,6 +189,7 @@ pub struct DesktopController {
 
     pub last_outcome: Option<RipOutcome>,
     pub last_reverification: Option<ReverificationRecord>,
+    pub last_listening_advice: Vec<(TrackNumber, rcr_audio::ListeningAdviceReport)>,
     pub history: Vec<JobRecord>,
 
     service: RipService,
@@ -243,6 +244,7 @@ impl DesktopController {
             last_diagnostics_preview: None,
             last_outcome: None,
             last_reverification: None,
+            last_listening_advice: Vec::new(),
             history,
             service,
         }
@@ -1134,6 +1136,33 @@ impl DesktopController {
         let rec = self.service.verify_manifest_offline(&mp, true)?;
         self.last_reverification = Some(rec.clone());
         Ok(rec)
+    }
+
+    /// Run non-destructive listening-advice analysis across saved lossless tracks (PRD §8 #2).
+    pub fn analyze_last_archive_listening_advice(
+        &mut self,
+    ) -> Result<Vec<(TrackNumber, rcr_audio::ListeningAdviceReport)>, AppError> {
+        let Some(ref out) = self.last_outcome else {
+            return Err(AppError::InvalidSelection(
+                "no completed archive to analyze".into(),
+            ));
+        };
+        let mut results = Vec::new();
+        for t in &out.manifest.tracks {
+            if let Some(art) = t.artifacts.first() {
+                let p = out.archive_dir.join(&art.relative_path);
+                if p.exists() {
+                    let report = rcr_audio::analyze_lossless_file_listening_advice(&p)?;
+                    results.push((t.number, report));
+                }
+            }
+        }
+        self.last_listening_advice = results.clone();
+        self.status_banner = format!(
+            "Listening advice complete for {} track(s) (advisory only; archive PCM unmodified)",
+            results.len()
+        );
+        Ok(results)
     }
 
     pub fn export_last_diagnostics(&self) -> Option<String> {

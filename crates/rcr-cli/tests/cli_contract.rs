@@ -396,6 +396,20 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
             .contains("Listening advice only")
     );
 
+    // 1c. `rcr compare` confirms FLAC and sibling WAV manifests have bit-for-bit identical PCM (exit 0)
+    let cmp_out = Command::new(rcr_bin())
+        .args([
+            "compare",
+            flac_dir.join("album.rip.json").to_str().unwrap(),
+            wav_dir.join("album.rip.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cmp_out.status.code(), Some(0));
+    let cmp_json: serde_json::Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
+    assert_eq!(cmp_json["allTracksIdenticalPcm"], true);
+
     // 2. Offline barcode lookup makes zero network calls and returns exit 0
     let bc_out = Command::new(rcr_bin())
         .args([
