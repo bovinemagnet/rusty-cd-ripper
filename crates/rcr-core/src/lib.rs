@@ -2,6 +2,7 @@
 
 pub mod cdtext;
 pub mod checksum;
+pub mod ctdb;
 pub mod discid;
 pub mod drive;
 pub mod events;
@@ -20,6 +21,7 @@ pub use checksum::{
     AR_FIRST_TRACK_SKIP_FRAMES, AR_LAST_TRACK_SKIP_FRAMES, AccurateRipCalculator,
     AccurateRipChecksums, StreamingSha256, compute_accuraterip, sha256_hex,
 };
+pub use ctdb::{CTDB_MARGIN_FRAMES, CtdbDiscCrcCalculator, ctdb_toc_id};
 pub use discid::{
     AccurateRipDiscId, accuraterip_disc_id, musicbrainz_disc_id, musicbrainz_toc_param,
 };
