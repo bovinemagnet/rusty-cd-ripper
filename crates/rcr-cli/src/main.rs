@@ -5,7 +5,7 @@ use rcr_audio::{AudioCodec, Mp3Preset, analyze_lossless_file_listening_advice};
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
     OffsetCorrection, OffsetSource, RipManifestV1, TrackNumber, compare_manifests,
-    musicbrainz_disc_id, render_text_report,
+    musicbrainz_disc_id, parse_legacy_rip_log, render_text_report, to_mymediascanner_export,
 };
 use rcr_drive::{
     ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
@@ -280,6 +280,18 @@ enum Commands {
     Compare {
         left: PathBuf,
         right: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Read a historical EAC or XLD rip log read-only into structured JSON/text (PRD §8 #2).
+    ParseLog {
+        log_file: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export an album.rip.json manifest as a MyMediaScanner read-only interchange document (Arch §3).
+    ExportScanner {
+        manifest: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -1017,6 +1029,72 @@ fn run(cli: Cli) -> u8 {
             } else {
                 EXIT_INTEGRITY_OR_REFERENCE_CONFLICT
             }
+        }
+
+        Commands::ParseLog { log_file, json } => match std::fs::read_to_string(&log_file) {
+            Ok(text) => {
+                let summary = parse_legacy_rip_log(&text);
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+                } else {
+                    println!(
+                        "Historical Log ({:?}) — Drive: {}, Offset: {:?}, Tracks: {}",
+                        summary.ripper,
+                        summary.drive_model.as_deref().unwrap_or("unknown"),
+                        summary.read_offset_correction,
+                        summary.tracks.len()
+                    );
+                    for t in &summary.tracks {
+                        println!(
+                            "  Track {:02}: Peak={} | T&C={:?} | AR={} (conf={:?})",
+                            t.number,
+                            t.peak_level_percent.as_deref().unwrap_or("n/a"),
+                            t.test_and_copy_match,
+                            t.accurate_rip_status,
+                            t.accurate_rip_confidence
+                        );
+                    }
+                }
+                EXIT_OK
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                EXIT_IO_FAILURE
+            }
+        },
+
+        Commands::ExportScanner { manifest, json } => {
+            let raw = match std::fs::read_to_string(&manifest) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return EXIT_IO_FAILURE;
+                }
+            };
+            let parsed: RipManifestV1 = match serde_json::from_str(&raw) {
+                Ok(m) => m,
+                Err(e) => {
+                    eprintln!("error: invalid manifest JSON: {e}");
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                }
+            };
+            if let Err(e) = parsed.validate() {
+                eprintln!("error: manifest validation failed: {e}");
+                return EXIT_INVALID_OR_UNSUPPORTED;
+            }
+            let exported = to_mymediascanner_export(&parsed);
+            if json {
+                println!("{}", serde_json::to_string_pretty(&exported).unwrap());
+            } else {
+                println!(
+                    "MyMediaScanner export: source={} discId={} tracks={} completeLosslessArchive={}",
+                    exported.source,
+                    exported.music_brainz_disc_id,
+                    exported.tracks.len(),
+                    exported.complete_lossless_archive
+                );
+            }
+            EXIT_OK
         }
     }
 }

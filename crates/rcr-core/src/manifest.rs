@@ -394,6 +394,76 @@ pub fn compare_manifests(left: &RipManifestV1, right: &RipManifestV1) -> Manifes
     }
 }
 
+/// MyMediaScanner read-only track interchange record (Architecture §3).
+/// Never promotes local secure matches to AccurateRip verified; leaves unavailable
+/// legacy quality percentages and defect counts explicitly `null`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyMediaScannerTrackRecord {
+    pub track_number: u8,
+    pub relative_path: Option<String>,
+    pub pcm_sha256: Option<String>,
+    pub accurate_rip_status: AccurateRipStatus,
+    pub accurate_rip_reason: String,
+    pub accurate_rip_v1: Option<String>,
+    pub accurate_rip_v2: Option<String>,
+    pub accurate_rip_confidence: Option<u32>,
+    pub peak_level_percent: Option<String>,
+    pub extraction_result: ExtractionResult,
+    pub quality_percentage: Option<u8>,
+    pub defect_count: Option<u32>,
+}
+
+/// MyMediaScanner album interchange projection (Architecture §3 & PRD §6).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MyMediaScannerExport {
+    pub source: String,
+    pub source_version: String,
+    pub schema_version: String,
+    pub job_id: String,
+    pub music_brainz_disc_id: String,
+    pub release_mbid: Option<String>,
+    pub complete_lossless_archive: bool,
+    pub tracks: Vec<MyMediaScannerTrackRecord>,
+}
+
+pub fn to_mymediascanner_export(manifest: &RipManifestV1) -> MyMediaScannerExport {
+    let tracks = manifest
+        .tracks
+        .iter()
+        .map(|t| MyMediaScannerTrackRecord {
+            track_number: t.number.get(),
+            relative_path: t.artifacts.first().map(|a| a.relative_path.clone()),
+            pcm_sha256: t.pcm_sha256.clone(),
+            // Architecture §3: NEVER promote local SecureLocal to AccurateRip verified!
+            accurate_rip_status: t.accurate_rip.status,
+            accurate_rip_reason: t.accurate_rip.reason.clone(),
+            accurate_rip_v1: t.accurate_rip.v1.clone(),
+            accurate_rip_v2: t.accurate_rip.v2.clone(),
+            accurate_rip_confidence: t.accurate_rip.confidence,
+            peak_level_percent: t.peak_sample.map(|p| {
+                let pct = (p as f64 / 32_768.0) * 100.0;
+                format!("{pct:.2}%")
+            }),
+            extraction_result: t.extraction.result,
+            quality_percentage: None,
+            defect_count: None,
+        })
+        .collect();
+
+    MyMediaScannerExport {
+        source: "rusty-cd-ripper".into(),
+        source_version: manifest.application.version.clone(),
+        schema_version: manifest.schema_version.clone(),
+        job_id: manifest.job_id.clone(),
+        music_brainz_disc_id: manifest.disc.music_brainz_disc_id.clone(),
+        release_mbid: manifest.disc.release_mbid.clone(),
+        complete_lossless_archive: manifest.complete_lossless_archive,
+        tracks,
+    }
+}
+
 fn validate_sha256_hex(s: &str) -> Result<(), ManifestError> {
     if s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         Ok(())
@@ -751,5 +821,21 @@ mod tests {
             missing.tracks[0].status,
             TrackComparisonStatus::MissingInRight
         );
+
+        // Architecture §3: MyMediaScanner export NEVER promotes local SecureLocal to AccurateRip verified
+        // and leaves unavailable qualityPercentage and defectCount explicitly null!
+        let mms = to_mymediascanner_export(&m1);
+        assert_eq!(mms.source, "rusty-cd-ripper");
+        assert_eq!(
+            mms.tracks[0].extraction_result,
+            ExtractionResult::SecureLocal
+        );
+        assert_eq!(
+            mms.tracks[0].accurate_rip_status,
+            AccurateRipStatus::NotChecked
+        );
+        assert_eq!(mms.tracks[0].peak_level_percent.as_deref(), Some("100.00%"));
+        assert!(mms.tracks[0].quality_percentage.is_none());
+        assert!(mms.tracks[0].defect_count.is_none());
     }
 }

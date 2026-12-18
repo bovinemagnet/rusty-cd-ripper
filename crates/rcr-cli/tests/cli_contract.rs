@@ -410,6 +410,38 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
     let cmp_json: serde_json::Value = serde_json::from_slice(&cmp_out.stdout).unwrap();
     assert_eq!(cmp_json["allTracksIdenticalPcm"], true);
 
+    // 1d. `rcr export-scanner` emits MyMediaScanner interchange JSON without promoting local match to AR verified
+    let exp_out = Command::new(rcr_bin())
+        .args([
+            "export-scanner",
+            flac_dir.join("album.rip.json").to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(exp_out.status.code(), Some(0));
+    let exp_json: serde_json::Value = serde_json::from_slice(&exp_out.stdout).unwrap();
+    assert_eq!(exp_json["source"], "rusty-cd-ripper");
+    assert_eq!(exp_json["tracks"][0]["accurateRipStatus"], "not_checked");
+    assert!(exp_json["tracks"][0]["qualityPercentage"].is_null());
+    assert!(exp_json["tracks"][0]["defectCount"].is_null());
+
+    // 1e. `rcr parse-log` reads a historical EAC log read-only
+    let sample_eac = dir.path().join("historical.log");
+    std::fs::write(
+        &sample_eac,
+        "Exact Audio Copy V1.6\nRead offset correction : +6\nTrack  1\nPeak level 98.4 %\nTest CRC 501EE8A0\nCopy CRC 501EE8A0\nAccurately ripped (confidence 12)\nCopy OK\n",
+    )
+    .unwrap();
+    let log_out = Command::new(rcr_bin())
+        .args(["parse-log", sample_eac.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(log_out.status.code(), Some(0));
+    let log_json: serde_json::Value = serde_json::from_slice(&log_out.stdout).unwrap();
+    assert_eq!(log_json["ripper"], "exact_audio_copy");
+    assert_eq!(log_json["tracks"][0]["accurateRipConfidence"], 12);
+
     // 2. Offline barcode lookup makes zero network calls and returns exit 0
     let bc_out = Command::new(rcr_bin())
         .args([
