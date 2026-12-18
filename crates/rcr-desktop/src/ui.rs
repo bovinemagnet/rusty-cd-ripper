@@ -28,11 +28,15 @@ impl RustyCdRipperView {
         }
     }
 
-    fn palette(&self) -> (u32, u32, u32, u32, u32, u32) {
+    fn palette(&self) -> (u32, u32, u32, u32, u32, u32, u32) {
         match self.controller.theme {
-            // (bg, surface, border, fg, accent, muted)
-            ThemeMode::Dark => (0x12151B, 0x1B202A, 0x2F3747, 0xEDF2F7, 0x3B82F6, 0x94A3B8),
-            ThemeMode::Light => (0xF5F7FA, 0xFFFFFF, 0xCBD5E1, 0x0F172A, 0x2563EB, 0x475569),
+            // (bg, surface, button_bg, border, fg, accent, muted)
+            ThemeMode::Dark => (
+                0x12151B, 0x1B202A, 0x252D3B, 0x364152, 0xEDF2F7, 0x3B82F6, 0x94A3B8,
+            ),
+            ThemeMode::Light => (
+                0xF5F7FA, 0xFFFFFF, 0xE8EEF6, 0xCBD5E1, 0x0F172A, 0x2563EB, 0x475569,
+            ),
         }
     }
 
@@ -1011,6 +1015,7 @@ impl RustyCdRipperView {
     fn render_first_run(
         &self,
         surface: u32,
+        btn_bg: u32,
         border: u32,
         accent: u32,
         muted: u32,
@@ -1107,13 +1112,16 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 div()
                                     .id("btn-first-run-probe")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child("Run Guided Read-Only Check")
@@ -1124,9 +1132,11 @@ impl RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-first-run-offset")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child("Declare Manual Offset")
@@ -1139,9 +1149,11 @@ impl RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-first-run-offline")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child(if self.controller.offline_mode {
@@ -1157,10 +1169,32 @@ impl RustyCdRipperView {
                             )
                             .child(
                                 div()
-                                    .id("btn-first-run-clear-cache")
+                                    .id("btn-first-run-cover-sidecar")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .child(if self.controller.write_cover_sidecar {
+                                        "Cover Sidecar: On"
+                                    } else {
+                                        "Cover Sidecar: Off"
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller.toggle_cover_sidecar();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-first-run-clear-cache")
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child("Clear Metadata Cache (Keep Audio)")
@@ -1172,9 +1206,11 @@ impl RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-first-run-scale")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child(format!("UI Scale: {}%", self.controller.ui_scale_pct))
@@ -1186,6 +1222,7 @@ impl RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-first-run-continue")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
@@ -1225,6 +1262,7 @@ impl RustyCdRipperView {
     fn render_review(
         &self,
         surface: u32,
+        btn_bg: u32,
         border: u32,
         accent: u32,
         muted: u32,
@@ -1252,14 +1290,16 @@ impl RustyCdRipperView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
                             .id("btn-review-retry")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
-                            .bg(rgb(if affected.is_empty() { surface } else { accent }))
+                            .bg(rgb(if affected.is_empty() { btn_bg } else { accent }))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!("Retry Affected Tracks ({})", affected.len()))
@@ -1271,9 +1311,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-reverify")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Verify Saved Files Offline")
@@ -1295,9 +1337,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-diag")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Save Sanitized Diagnostic Report")
@@ -1320,9 +1364,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-mp3-preset")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!(
@@ -1337,9 +1383,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-portable")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!(
@@ -1353,9 +1401,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-advice")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Run Listening Advice")
@@ -1366,9 +1416,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-replaygain")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Compute ReplayGain 2.0")
@@ -1379,9 +1431,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-image")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Export Single-Image FLAC+CUE")
@@ -1392,9 +1446,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-open-folder")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Open Archive Folder")
@@ -1410,33 +1466,45 @@ impl RustyCdRipperView {
             );
 
         if let Some(counts) = self.controller.review_result_counts() {
-            panel = panel.child(
-                div()
-                    .p_3()
-                    .bg(rgb(surface))
-                    .border_1()
-                    .border_color(rgb(border))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child("Result Counts (Separate Extraction / Reference / File Check):")
-                    .child(format!(
-                        "  Extraction — Secure locally: {} | Recovered locally: {} | Repeated, unconfirmed: {} | Burst: {} | Unresolved/interrupted: {}",
-                        counts.secure_local,
-                        counts.recovered_local,
-                        counts.repeated_unconfirmed,
-                        counts.burst,
-                        counts.unresolved_or_interrupted
-                    ))
-                    .child(format!(
-                        "  Reference — Match: {} | Mismatch: {} | Not checked/other: {}   ||   File Check — Checked: {} | Failed: {}",
-                        counts.reference_match,
-                        counts.reference_mismatch,
-                        counts.reference_not_checked,
-                        counts.file_checked,
-                        counts.file_failed
-                    )),
-            );
+            let ctdb_line = self.controller.last_outcome.as_ref().and_then(|o| {
+                let id = o.manifest.disc.ctdb_toc_id.as_deref()?;
+                let crc = o
+                    .manifest
+                    .disc
+                    .ctdb_disc_crc32
+                    .as_deref()
+                    .unwrap_or("n/a (partial)");
+                Some(format!("  CTDB — TOC ID: {id} | Disc CRC32: {crc}"))
+            });
+            let mut summary_box = div()
+                .p_3()
+                .bg(rgb(surface))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child("Result Counts (Separate Extraction / Reference / File Check):")
+                .child(format!(
+                    "  Extraction — Secure locally: {} | Recovered locally: {} | Repeated, unconfirmed: {} | Burst: {} | Unresolved/interrupted: {}",
+                    counts.secure_local,
+                    counts.recovered_local,
+                    counts.repeated_unconfirmed,
+                    counts.burst,
+                    counts.unresolved_or_interrupted
+                ))
+                .child(format!(
+                    "  Reference — Match: {} | Mismatch: {} | Not checked/other: {}   ||   File Check — Checked: {} | Failed: {}",
+                    counts.reference_match,
+                    counts.reference_mismatch,
+                    counts.reference_not_checked,
+                    counts.file_checked,
+                    counts.file_failed
+                ));
+            if let Some(line) = ctdb_line {
+                summary_box = summary_box.child(line);
+            }
+            panel = panel.child(summary_box);
         }
 
         let explanations = self.controller.review_actionable_explanations();
@@ -1534,6 +1602,7 @@ impl RustyCdRipperView {
     fn render_history(
         &self,
         surface: u32,
+        btn_bg: u32,
         border: u32,
         muted: u32,
         cx: &mut Context<Self>,
@@ -1556,9 +1625,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-clear-history")
+                            .cursor_pointer()
                             .px_3()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Clear History (Keep Audio)")
@@ -1582,13 +1653,16 @@ impl RustyCdRipperView {
                 let manifest_opt = job.manifest_path.as_ref().map(std::path::PathBuf::from);
                 let mut actions = div()
                     .flex()
+                    .flex_wrap()
                     .gap_2()
                     .child(
                         div()
                             .id(("hist-resume", hi))
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_sm()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Resume")
@@ -1600,9 +1674,11 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id(("hist-open", hi))
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_sm()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Open Folder")
@@ -1617,9 +1693,11 @@ impl RustyCdRipperView {
                     actions = actions.child(
                         div()
                             .id(("hist-verify", hi))
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_sm()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Verify Offline")
@@ -1664,7 +1742,7 @@ impl Focusable for RustyCdRipperView {
 
 impl Render for RustyCdRipperView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (bg, surface, border, fg, accent, muted) = self.palette();
+        let (bg, surface, btn_bg, border, fg, accent, muted) = self.palette();
         let qualified = self
             .controller
             .active_profile
@@ -1673,8 +1751,10 @@ impl Render for RustyCdRipperView {
 
         let top_bar = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
+            .gap_2()
             .px_4()
             .py_2()
             .bg(rgb(surface))
@@ -1683,15 +1763,18 @@ impl Render for RustyCdRipperView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(div().text_lg().child("Rusty CD Ripper"))
                     .child(
                         div()
                             .id("btn-drive-cycle")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!("Drive: {}", self.controller.active_drive_id))
@@ -1702,9 +1785,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-refresh")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Refresh")
@@ -1715,9 +1800,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-eject")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(if self.controller.can_eject() {
@@ -1732,9 +1819,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-lookup")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Lookup")
@@ -1759,14 +1848,26 @@ impl Render for RustyCdRipperView {
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .gap_2()
                     .child(
                         div()
                             .id("btn-setup")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(if self.controller.screen == AppScreen::FirstRun {
+                                accent
+                            } else {
+                                btn_bg
+                            }))
+                            .text_color(rgb(if self.controller.screen == AppScreen::FirstRun {
+                                0xFFFFFF
+                            } else {
+                                fg
+                            }))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Setup")
@@ -1778,9 +1879,20 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-workspace")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(if self.controller.screen == AppScreen::Workspace {
+                                accent
+                            } else {
+                                btn_bg
+                            }))
+                            .text_color(rgb(if self.controller.screen == AppScreen::Workspace {
+                                0xFFFFFF
+                            } else {
+                                fg
+                            }))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Workspace")
@@ -1792,9 +1904,20 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(if self.controller.screen == AppScreen::Review {
+                                accent
+                            } else {
+                                btn_bg
+                            }))
+                            .text_color(rgb(if self.controller.screen == AppScreen::Review {
+                                0xFFFFFF
+                            } else {
+                                fg
+                            }))
                             .border_1()
                             .border_color(rgb(border))
                             .child("Review")
@@ -1806,9 +1929,20 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-history")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(if self.controller.screen == AppScreen::History {
+                                accent
+                            } else {
+                                btn_bg
+                            }))
+                            .text_color(rgb(if self.controller.screen == AppScreen::History {
+                                0xFFFFFF
+                            } else {
+                                fg
+                            }))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!("History ({})", self.controller.history.len()))
@@ -1820,9 +1954,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-theme")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(match self.controller.theme {
@@ -1841,9 +1977,11 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-pause")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child(if self.controller.is_paused {
@@ -1859,6 +1997,7 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-cancel")
+                                    .cursor_pointer()
                                     .px_3()
                                     .py_1()
                                     .rounded_md()
@@ -1874,6 +2013,7 @@ impl Render for RustyCdRipperView {
                         div().child(
                             div()
                                 .id("btn-rip")
+                                .cursor_pointer()
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
@@ -1896,17 +2036,17 @@ impl Render for RustyCdRipperView {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_first_run(surface, border, accent, muted, cx)),
+                .child(self.render_first_run(surface, btn_bg, border, accent, muted, cx)),
             AppScreen::Review => div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_review(surface, border, accent, muted, cx)),
+                .child(self.render_review(surface, btn_bg, border, accent, muted, cx)),
             AppScreen::History => div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_history(surface, border, muted, cx)),
+                .child(self.render_history(surface, btn_bg, border, muted, cx)),
             AppScreen::Workspace => {
                 let album_title = self
                     .controller
@@ -2116,13 +2256,16 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 div()
                                     .id("btn-toggle-compilation")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child(if is_compilation {
@@ -2138,9 +2281,11 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-search-mb")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child("Search MB")
@@ -2153,9 +2298,11 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-read-cdtext")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child("CD-Text")
@@ -2167,13 +2314,17 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .items_center()
                             .gap_2()
                             .child(div().text_color(rgb(muted)).child(cover_label))
                             .child(
                                 div()
                                     .id("btn-fetch-cover")
-                                    .px_1()
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .rounded_sm()
@@ -2185,7 +2336,10 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-local-cover")
-                                    .px_1()
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .rounded_sm()
@@ -2199,7 +2353,10 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-rm-cover")
-                                    .px_1()
+                                    .cursor_pointer()
+                                    .px_2()
+                                    .py_1()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .rounded_sm()
@@ -2252,9 +2409,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-mode")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!(
@@ -2269,9 +2428,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-format")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!("Format: {formats_label} (click to switch)"))
@@ -2283,9 +2444,11 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-portable-mp3")
+                            .cursor_pointer()
                             .px_2()
                             .py_1()
                             .rounded_md()
+                            .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
                             .child(format!(
@@ -2309,13 +2472,16 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .flex()
+                            .flex_wrap()
                             .gap_2()
                             .child(
                                 div()
                                     .id("btn-undo")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child(format!("Undo ({})", self.controller.undo_stack.len()))
@@ -2327,9 +2493,11 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("btn-discard")
+                                    .cursor_pointer()
                                     .px_2()
                                     .py_1()
                                     .rounded_md()
+                                    .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
                                     .child(if self.controller.pending_discard_confirmation {
@@ -2413,7 +2581,7 @@ impl Render for RustyCdRipperView {
                     sidebar = sidebar.child(picker);
                 }
 
-                // Central track table with SEPARATE Extraction, Reference, and File Check columns (PRD §5)
+                // Central track table with aligned flex columns and SEPARATE Extraction, Reference, and File Check columns (PRD §5)
                 let mut table = div()
                     .id("scroll-tracks")
                     .flex_1()
@@ -2424,34 +2592,31 @@ impl Render for RustyCdRipperView {
                     .flex_col()
                     .gap_2()
                     .child(
-                    div()
-                        .flex()
-                        .justify_between()
-                        .px_2()
-                        .py_1()
-                        .bg(rgb(surface))
-                        .border_1()
-                        .border_color(rgb(border))
-                        .child(
-                            "# | Title | Artist | Duration | Progress | Attempts | Extraction | Reference | File Check",
-                        ),
-                );
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_1()
+                            .bg(rgb(surface))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .text_color(rgb(muted))
+                            .child(div().w(px(54.0)).child("#"))
+                            .child(div().flex_1().child("Title"))
+                            .child(div().w(px(130.0)).child("Artist"))
+                            .child(div().w(px(56.0)).child("Dur"))
+                            .child(div().w(px(42.0)).child("Prog"))
+                            .child(div().w(px(34.0)).child("Att"))
+                            .child(div().w(px(120.0)).child("Extraction"))
+                            .child(div().w(px(96.0)).child("Reference"))
+                            .child(div().w(px(88.0)).child("File Check"))
+                            .child(div().w(px(185.0)).child("Actions")),
+                    );
 
                 for (idx, row) in self.controller.track_rows.iter().enumerate() {
                     let is_focused = idx == self.controller.focused_row;
                     let sel_mark = if row.selected { "[x]" } else { "[ ]" };
-                    let line = format!(
-                        "{sel_mark} {:02} | {} | {} | {} | {}% | {} | {} | {} | {}",
-                        row.number.get(),
-                        row.title,
-                        row.artist,
-                        row.duration_label,
-                        row.progress_pct,
-                        row.attempts,
-                        row.extraction_badge,
-                        row.reference_badge,
-                        row.file_check_badge
-                    );
                     let mut row_el = div()
                         .id(("track-row", idx))
                         .flex()
@@ -2465,15 +2630,42 @@ impl Render for RustyCdRipperView {
                             div()
                                 .flex()
                                 .items_center()
-                                .justify_between()
                                 .gap_2()
-                                .child(div().id(("track-sel", idx)).child(line).on_click(
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.controller.focused_row = idx;
-                                        this.controller.toggle_row_expanded(idx);
-                                        cx.notify();
-                                    }),
-                                ))
+                                .child(
+                                    div()
+                                        .id(("track-sel", idx))
+                                        .flex_1()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div().w(px(54.0)).child(format!(
+                                                "{sel_mark} {:02}",
+                                                row.number.get()
+                                            )),
+                                        )
+                                        .child(div().flex_1().child(row.title.clone()))
+                                        .child(div().w(px(130.0)).child(row.artist.clone()))
+                                        .child(div().w(px(56.0)).child(row.duration_label.clone()))
+                                        .child(
+                                            div()
+                                                .w(px(42.0))
+                                                .child(format!("{}%", row.progress_pct)),
+                                        )
+                                        .child(div().w(px(34.0)).child(format!("{}", row.attempts)))
+                                        .child(
+                                            div().w(px(120.0)).child(row.extraction_badge.clone()),
+                                        )
+                                        .child(div().w(px(96.0)).child(row.reference_badge.clone()))
+                                        .child(
+                                            div().w(px(88.0)).child(row.file_check_badge.clone()),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.controller.focused_row = idx;
+                                            this.controller.toggle_row_expanded(idx);
+                                            cx.notify();
+                                        })),
+                                )
                                 .child(
                                     div()
                                         .flex()
@@ -2481,7 +2673,10 @@ impl Render for RustyCdRipperView {
                                         .child(
                                             div()
                                                 .id(("track-toggle", idx))
+                                                .cursor_pointer()
                                                 .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
                                                 .child(if row.selected {
@@ -2497,7 +2692,10 @@ impl Render for RustyCdRipperView {
                                         .child(
                                             div()
                                                 .id(("track-edit", idx))
+                                                .cursor_pointer()
                                                 .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
                                                 .child("Title")
@@ -2511,7 +2709,10 @@ impl Render for RustyCdRipperView {
                                         .child(
                                             div()
                                                 .id(("track-edit-artist", idx))
+                                                .cursor_pointer()
                                                 .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
                                                 .child("Artist")
@@ -2525,7 +2726,10 @@ impl Render for RustyCdRipperView {
                                         .child(
                                             div()
                                                 .id(("track-edit-composer", idx))
+                                                .cursor_pointer()
                                                 .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
                                                 .child("Comp")
@@ -2539,7 +2743,10 @@ impl Render for RustyCdRipperView {
                                         .child(
                                             div()
                                                 .id(("track-edit-isrc", idx))
+                                                .cursor_pointer()
                                                 .px_1()
+                                                .rounded_sm()
+                                                .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
                                                 .child("ISRC")

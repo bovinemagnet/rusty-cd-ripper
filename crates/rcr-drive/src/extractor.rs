@@ -766,11 +766,25 @@ impl TrackExtractor {
                             }
                         }
 
-                        // Individual sector reread (ADR-04 §3)
+                        // ADR-04 §3: On overlap mismatch, read with neighboring guard sectors (clamped to permitted bounds)
+                        // and verify continuity with neighboring clean spool sectors before accepting a vote!
+                        let use_guard_read = disputed_map
+                            .get(&target_lba)
+                            .is_some_and(|e| e.had_overlap_mismatch)
+                            && max_read >= 3;
+                        let (req_start, req_count) = if use_guard_read {
+                            let gs = (target_lba.0 - 1).max(min_permitted.0);
+                            let ge = (target_lba.0 + 2).min(max_permitted_excl.0);
+                            (Lba(gs), ((ge - gs) as u32).max(1))
+                        } else {
+                            (target_lba, 1)
+                        };
+                        let target_rel = (target_lba.0 - req_start.0) as usize;
+
                         let req = ReadRequest {
                             request_id: self.alloc_request_id(),
-                            start_lba: target_lba,
-                            sector_count: 1,
+                            start_lba: req_start,
+                            sector_count: req_count,
                             expected_generation: snapshot.media_generation,
                             deadline_ms: 10_000,
                             flags: ReadFlags {
@@ -781,9 +795,9 @@ impl TrackExtractor {
 
                         match drive.read_once(req) {
                             Ok(obs) => {
-                                let independence = classify_independence(&obs, reread_independent);
-                                let ev = disputed_map.get_mut(&target_lba).unwrap();
-                                if obs.data.len() != BYTES_PER_SECTOR {
+                                let expected_len = (req_count as usize) * BYTES_PER_SECTOR;
+                                if obs.data.len() != expected_len {
+                                    let ev = disputed_map.get_mut(&target_lba).unwrap();
                                     ev.record_observation(
                                         &obs.data,
                                         false,
@@ -791,10 +805,50 @@ impl TrackExtractor {
                                         obs.elapsed_ms,
                                     );
                                 } else {
+                                    // Verify guard neighbor continuity when reading with guard sectors!
+                                    let mut guard_ok = true;
+                                    if use_guard_read {
+                                        for gi in 0..(req_count as usize) {
+                                            if gi == target_rel {
+                                                continue;
+                                            }
+                                            let g_lba = req_start.0 + gi as i32;
+                                            if g_lba >= raw_start && g_lba < raw_end {
+                                                let g_sidx = (g_lba - raw_start) as usize;
+                                                if g_sidx < idx
+                                                    && !disputed_map.contains_key(&Lba(g_lba))
+                                                    && let Ok(expected_guard) =
+                                                        read_sector_from_spool(
+                                                            &mut pass_a_spool,
+                                                            g_sidx,
+                                                        )
+                                                {
+                                                    let observed_guard = &obs.data[gi
+                                                        * BYTES_PER_SECTOR
+                                                        ..(gi + 1) * BYTES_PER_SECTOR];
+                                                    if observed_guard != expected_guard.as_slice() {
+                                                        guard_ok = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let independence = if guard_ok {
+                                        classify_independence(&obs, reread_independent)
+                                    } else {
+                                        EvidenceIndependence::NonVoting
+                                    };
+                                    let slice = &obs.data[target_rel * BYTES_PER_SECTOR
+                                        ..(target_rel + 1) * BYTES_PER_SECTOR];
                                     let c2_flag = obs.c2_availability == C2Availability::Available
-                                        && obs.c2_sector_alerts.first().copied().unwrap_or(false);
+                                        && obs
+                                            .c2_sector_alerts
+                                            .get(target_rel)
+                                            .copied()
+                                            .unwrap_or(false);
+                                    let ev = disputed_map.get_mut(&target_lba).unwrap();
                                     ev.record_observation(
-                                        &obs.data,
+                                        slice,
                                         c2_flag,
                                         independence,
                                         obs.elapsed_ms,

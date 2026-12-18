@@ -111,6 +111,16 @@ pub fn build_disc_coverage_map(manifest: &RipManifestV1) -> DiscCoverageMap {
     }
 }
 
+/// Track entry for a single-image CUE sheet (file-relative INDEX 01 + optional measured INDEX 00 + metadata).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SingleImageCueTrack {
+    pub number: TrackNumber,
+    pub index01_sectors: u32,
+    pub index00_sectors: Option<u32>,
+    pub title: Option<String>,
+    pub performer: Option<String>,
+}
+
 /// Generate a single-image UTF-8 CUE sheet with file-relative `INDEX 01 MM:SS:FF` positions (ADR-02, PRD §8 #1).
 /// Never adds 150 to file positions and never invents `INDEX 00` from silence.
 pub fn generate_single_image_cue(
@@ -119,6 +129,35 @@ pub fn generate_single_image_cue(
     album_artist: &str,
     disc_id: &str,
     tracks: &[(TrackNumber, u32, Option<u32>)], // (track_num, index01_file_sectors, optional_measured_index00_file_sectors)
+) -> String {
+    let entries: Vec<SingleImageCueTrack> = tracks
+        .iter()
+        .map(
+            |&(number, index01_sectors, index00_sectors)| SingleImageCueTrack {
+                number,
+                index01_sectors,
+                index00_sectors,
+                title: None,
+                performer: None,
+            },
+        )
+        .collect();
+    generate_single_image_cue_with_tracks(
+        image_filename,
+        album_title,
+        album_artist,
+        disc_id,
+        &entries,
+    )
+}
+
+/// Generate a single-image UTF-8 CUE sheet including per-track `TITLE` and `PERFORMER` metadata.
+pub fn generate_single_image_cue_with_tracks(
+    image_filename: &str,
+    album_title: &str,
+    album_artist: &str,
+    disc_id: &str,
+    tracks: &[SingleImageCueTrack],
 ) -> String {
     let mut out = String::new();
     out.push_str(&format!("REM DISCID {disc_id}\n"));
@@ -130,12 +169,25 @@ pub fn generate_single_image_cue(
     out.push_str(&format!("TITLE \"{}\"\n", escape_cue(album_title)));
     out.push_str(&format!("FILE \"{}\" WAVE\n", escape_cue(image_filename)));
 
-    for &(tn, idx01_sectors, idx00_opt) in tracks {
-        out.push_str(&format!("  TRACK {:02} AUDIO\n", tn.get()));
-        if let Some(idx00) = idx00_opt {
+    for t in tracks {
+        out.push_str(&format!("  TRACK {:02} AUDIO\n", t.number.get()));
+        if let Some(ref title) = t.title
+            && !title.trim().is_empty()
+        {
+            out.push_str(&format!("    TITLE \"{}\"\n", escape_cue(title)));
+        }
+        if let Some(ref perf) = t.performer
+            && !perf.trim().is_empty()
+        {
+            out.push_str(&format!("    PERFORMER \"{}\"\n", escape_cue(perf)));
+        }
+        if let Some(idx00) = t.index00_sectors {
             out.push_str(&format!("    INDEX 00 {}\n", format_cue_msf(idx00)));
         }
-        out.push_str(&format!("    INDEX 01 {}\n", format_cue_msf(idx01_sectors)));
+        out.push_str(&format!(
+            "    INDEX 01 {}\n",
+            format_cue_msf(t.index01_sectors)
+        ));
     }
     out
 }
@@ -214,16 +266,31 @@ pub fn build_single_image_from_manifest(
     let mut enc: Box<dyn Encoder> = Box::new(FlacEncoder::create(&image_flac_path, &tags)?);
     let mut combined_sha = StreamingSha256::new();
     let mut total_frames = 0u64;
-    let mut cue_tracks: Vec<(TrackNumber, u32, Option<u32>)> = Vec::new();
+    let mut cue_tracks: Vec<SingleImageCueTrack> = Vec::new();
 
     for t in &manifest.tracks {
         let art = t.artifacts.first().ok_or_else(|| {
             AudioError::FormatMismatch(format!("track {:02} has no artifact", t.number.get()))
         })?;
         let track_path = source_dir.join(&art.relative_path);
+        let t_tags = crate::verify::read_tags_from_lossless(
+            &track_path,
+            t.number.get(),
+            manifest.tracks.len() as u8,
+        );
         let file_sectors = u32::try_from(total_frames / (FRAMES_PER_SECTOR as u64))
             .map_err(|_| AudioError::FormatMismatch("image sector count exceeds u32".into()))?;
-        cue_tracks.push((t.number, file_sectors, None));
+        cue_tracks.push(SingleImageCueTrack {
+            number: t.number,
+            index01_sectors: file_sectors,
+            index00_sectors: None,
+            title: Some(t_tags.title),
+            performer: if t_tags.artist.trim().is_empty() {
+                None
+            } else {
+                Some(t_tags.artist)
+            },
+        });
 
         stream_decode_lossless_frames(&track_path, |chunk| {
             combined_sha.update(&frames_to_le_bytes(chunk));
@@ -240,7 +307,7 @@ pub fn build_single_image_from_manifest(
         verify_lossless_against_source(&staged.path, &expected_combined_pcm_sha, total_frames)?;
 
     let coverage = build_disc_coverage_map(&manifest);
-    let cue_text = generate_single_image_cue(
+    let cue_text = generate_single_image_cue_with_tracks(
         image_filename,
         &tags.album,
         &tags.album_artist,

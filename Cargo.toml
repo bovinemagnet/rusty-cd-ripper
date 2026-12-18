@@ -27,7 +27,7 @@ base64 = "0.22.1"
 chrono = { version = "0.4.46", features = ["serde"] }
 clap = { version = "4.6.10", features = ["derive"] }
 gpui = "0.3.0"
-gpui_platform = { version = "0.3.0", features = ["runtime_shaders"] }
+gpui_platform = { version = "0.3.0", features = ["font-kit", "runtime_shaders", "wayland", "x11"] }
 hex = "0.4.3"
 hound = "3.5.1"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp"] }

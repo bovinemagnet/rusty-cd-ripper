@@ -604,3 +604,22 @@ fn desktop_discard_restores_baseline_first_run_persists_mp3_presets_and_fr11_edi
         "{genre}/{album_artist}/{album}"
     );
 }
+
+#[test]
+fn gpui_platform_enables_native_font_and_windowing_features() {
+    // Regression guard: gpui_platform 0.3.0 omits `font-kit` (macOS CoreText) and `wayland`/`x11`
+    // (Linux windowing) from default features, silently falling back to NoopTextSystem (blank text).
+    let manifest = std::fs::read_to_string(repo_root().join("Cargo.toml")).unwrap();
+    let gpui_platform_line = manifest
+        .lines()
+        .find(|line| line.trim_start().starts_with("gpui_platform"))
+        .expect("workspace Cargo.toml must declare gpui_platform");
+    assert!(
+        gpui_platform_line.contains("\"font-kit\""),
+        "gpui_platform must enable \"font-kit\" so macOS renders text via AppleTextSystem: {gpui_platform_line}"
+    );
+    assert!(
+        gpui_platform_line.contains("\"wayland\"") && gpui_platform_line.contains("\"x11\""),
+        "gpui_platform must enable Linux windowing backends: {gpui_platform_line}"
+    );
+}

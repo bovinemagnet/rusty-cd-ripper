@@ -8,7 +8,7 @@ use rcr_desktop::{DesktopController, RustyCdRipperView};
 fn main() {
     application().run(|cx: &mut App| {
         cx.activate(true);
-        let bounds = Bounds::centered(None, size(px(1100.0), px(720.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
         let archive_root = std::env::current_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join("Archive");

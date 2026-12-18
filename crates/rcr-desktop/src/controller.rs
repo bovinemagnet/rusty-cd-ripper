@@ -163,6 +163,7 @@ pub struct DesktopController {
     pub settings_path: Option<PathBuf>,
     pub ui_scale_pct: u16,
     pub offline_mode: bool,
+    pub write_cover_sidecar: bool,
     pub network_disclosure_acknowledged: bool,
 
     pub available_drives: Vec<String>,
@@ -228,6 +229,7 @@ impl DesktopController {
             settings_path: None,
             ui_scale_pct: 100,
             offline_mode: true,
+            write_cover_sidecar: true,
             network_disclosure_acknowledged: false,
             available_drives: drives,
             discovered_system_drives: system_drives,
@@ -312,6 +314,9 @@ impl DesktopController {
             if let Some(off) = v.get("offlineMode").and_then(|x| x.as_bool()) {
                 self.offline_mode = off;
             }
+            if let Some(wcs) = v.get("writeCoverSidecar").and_then(|x| x.as_bool()) {
+                self.write_cover_sidecar = wcs;
+            }
             if let Some(m) = v.get("mode").and_then(|x| x.as_str()) {
                 self.mode = match m {
                     "burst" => ExtractionMode::Burst,
@@ -352,6 +357,7 @@ impl DesktopController {
             "darkTheme": self.theme == ThemeMode::Dark,
             "uiScalePct": self.ui_scale_pct,
             "offlineMode": self.offline_mode,
+            "writeCoverSidecar": self.write_cover_sidecar,
             "mode": mode_str,
             "networkDisclosureAcknowledged": self.network_disclosure_acknowledged,
         });
@@ -362,6 +368,16 @@ impl DesktopController {
 
     pub fn drive_locks(&self) -> rcr_app::DriveLockRegistry {
         self.service.locks().clone()
+    }
+
+    pub fn toggle_cover_sidecar(&mut self) {
+        self.write_cover_sidecar = !self.write_cover_sidecar;
+        self.save_settings();
+        self.status_banner = if self.write_cover_sidecar {
+            "Cover art sidecar (cover.jpg/cover.png) enabled".into()
+        } else {
+            "Cover art sidecar disabled (embedded artwork tags only)".into()
+        };
     }
 
     pub fn acknowledge_first_run(&mut self, enable_online: bool) {
@@ -909,6 +925,7 @@ impl DesktopController {
         req.metadata = self.metadata.clone();
         req.naming = self.naming.clone();
         req.offline = self.offline_mode;
+        req.write_cover_sidecar = self.write_cover_sidecar;
         req.dry_run_no_publish = dry_run_no_publish;
         req
     }
@@ -1620,6 +1637,7 @@ impl DesktopController {
         req.metadata = self.metadata.clone();
         req.naming = self.naming.clone();
         req.offline = self.offline_mode;
+        req.write_cover_sidecar = self.write_cover_sidecar;
         req.dry_run_no_publish = dry_run_no_publish;
 
         self.is_ripping = true;
