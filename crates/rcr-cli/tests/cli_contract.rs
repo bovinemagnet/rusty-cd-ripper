@@ -486,6 +486,31 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
             .ends_with(" dB")
     );
 
+    // 1h. `rcr reencode --format opus` generates verified Opus derivatives without optical reads when ffmpeg is present
+    if rcr_audio::is_ffmpeg_available() {
+        let opus_dir = dir.path().join("OpusOut");
+        let op_out = Command::new(rcr_bin())
+            .args([
+                "reencode",
+                flac_dir.join("album.rip.json").to_str().unwrap(),
+                "--format",
+                "opus",
+                "--output",
+                opus_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(
+            op_out.status.code(),
+            Some(0),
+            "stderr: {}",
+            String::from_utf8_lossy(&op_out.stderr)
+        );
+        let op_json: serde_json::Value = serde_json::from_slice(&op_out.stdout).unwrap();
+        assert_eq!(op_json.as_array().unwrap().len(), 2);
+    }
+
     // 2. Offline barcode lookup makes zero network calls and returns exit 0
     let bc_out = Command::new(rcr_bin())
         .args([

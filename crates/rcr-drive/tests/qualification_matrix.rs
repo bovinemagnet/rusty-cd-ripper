@@ -538,6 +538,11 @@ fn mmc_cdb_builders_sense_decoder_and_probe() {
     assert_eq!(toc_cdb[0], 0x43);
     assert_eq!(u16::from_be_bytes([toc_cdb[7], toc_cdb[8]]), 804);
 
+    let cdtext_cdb = rcr_drive::build_mmc_read_cdtext_cdb(4096);
+    assert_eq!(cdtext_cdb[0], 0x43);
+    assert_eq!(cdtext_cdb[2], 0x05);
+    assert_eq!(u16::from_be_bytes([cdtext_cdb[7], cdtext_cdb[8]]), 4096);
+
     let mut sense_buf = [0u8; 18];
     sense_buf[0] = 0x70;
     sense_buf[2] = 0x02;

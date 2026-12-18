@@ -2,8 +2,9 @@ use chrono::Utc;
 use clap::{Parser, Subcommand, ValueEnum};
 use rcr_app::{AppError, Journal, RipRequest, RipService};
 use rcr_audio::{
-    AudioCodec, Mp3Preset, analyze_lossless_file_listening_advice,
+    AudioCodec, DerivativeFormat, Mp3Preset, analyze_lossless_file_listening_advice,
     build_single_image_from_manifest, finalize_from_energies, measure_lossless_file_replaygain,
+    transcode_lossless_derivative,
 };
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
@@ -81,6 +82,13 @@ impl From<Mp3PresetArg> for Mp3Preset {
             Mp3PresetArg::Cbr320 => Mp3Preset::Cbr320,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ReencodeFormatArg {
+    Mp3,
+    Alac,
+    Opus,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -263,11 +271,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// Generate portable MP3 derivatives from an already-archived verified lossless manifest.
+    /// Generate portable derivatives (MP3, ALAC, or Opus) from an already-archived verified lossless manifest.
     Reencode {
         manifest: PathBuf,
+        #[arg(long, value_enum, default_value = "mp3")]
+        format: ReencodeFormatArg,
         #[arg(long, value_enum, default_value = "v0")]
         preset: Mp3PresetArg,
+        #[arg(long, default_value_t = 160)]
+        opus_bitrate: u16,
         #[arg(long)]
         output: PathBuf,
         #[arg(long)]
@@ -947,31 +959,92 @@ fn run(cli: Cli) -> u8 {
 
         Commands::Reencode {
             manifest,
+            format,
             preset,
+            opus_bitrate,
             output,
             json,
-        } => {
-            let service = match Journal::open_in_memory() {
-                Ok(j) => RipService::new(j),
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return EXIT_IO_FAILURE;
+        } => match format {
+            ReencodeFormatArg::Mp3 => {
+                let service = match Journal::open_in_memory() {
+                    Ok(j) => RipService::new(j),
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return EXIT_IO_FAILURE;
+                    }
+                };
+                match service.reencode_portable_from_manifest(
+                    &manifest,
+                    preset.into(),
+                    &output,
+                    None,
+                ) {
+                    Ok(paths) => {
+                        if json {
+                            println!("{}", serde_json::to_string_pretty(&paths).unwrap());
+                        } else {
+                            for p in paths {
+                                println!("{}", p.display());
+                            }
+                        }
+                        EXIT_OK
+                    }
+                    Err(e) => map_app_error(e),
                 }
-            };
-            match service.reencode_portable_from_manifest(&manifest, preset.into(), &output, None) {
-                Ok(paths) => {
-                    if json {
-                        println!("{}", serde_json::to_string_pretty(&paths).unwrap());
-                    } else {
-                        for p in paths {
-                            println!("{}", p.display());
+            }
+            ReencodeFormatArg::Alac | ReencodeFormatArg::Opus => {
+                let raw = match std::fs::read_to_string(&manifest) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: {e}");
+                        return EXIT_IO_FAILURE;
+                    }
+                };
+                let parsed: RipManifestV1 = match serde_json::from_str(&raw) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        eprintln!("error: invalid manifest JSON: {e}");
+                        return EXIT_INVALID_OR_UNSUPPORTED;
+                    }
+                };
+                let Some(src_dir) = manifest.parent() else {
+                    eprintln!("error: manifest has no parent directory");
+                    return EXIT_IO_FAILURE;
+                };
+                let dfmt = match format {
+                    ReencodeFormatArg::Alac => DerivativeFormat::Alac,
+                    ReencodeFormatArg::Opus => DerivativeFormat::Opus {
+                        bitrate_kbps: opus_bitrate,
+                    },
+                    ReencodeFormatArg::Mp3 => unreachable!(),
+                };
+                let mut outputs = Vec::new();
+                for t in &parsed.tracks {
+                    let Some(art) = t.artifacts.first() else {
+                        continue;
+                    };
+                    let src = src_dir.join(&art.relative_path);
+                    let dest_rel =
+                        PathBuf::from(&art.relative_path).with_extension(dfmt.extension());
+                    let dest = output.join(dest_rel);
+                    match transcode_lossless_derivative(&src, &dest, dfmt) {
+                        Ok(o) => outputs.push(o),
+                        Err(e) => {
+                            eprintln!("error: {e}");
+                            return EXIT_IO_FAILURE;
                         }
                     }
-                    EXIT_OK
                 }
-                Err(e) => map_app_error(e),
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&outputs).unwrap());
+                } else {
+                    for o in outputs {
+                        println!("{}", o.path.display());
+                    }
+                }
+                EXIT_OK
             }
-        }
+        },
 
         Commands::Analyze { file, json } => match analyze_lossless_file_listening_advice(&file) {
             Ok(report) => {

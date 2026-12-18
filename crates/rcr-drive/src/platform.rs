@@ -39,6 +39,20 @@ pub fn build_mmc_read_toc_cdb(allocation_length: u16) -> [u8; 10] {
     ]
 }
 
+/// Cross-platform MMC-3 SCSI `READ TOC` format 0x05 (CD-Text) CDB builder (10 bytes, PRD §8 #4).
+pub fn build_mmc_read_cdtext_cdb(allocation_length: u16) -> [u8; 10] {
+    let alloc = allocation_length.to_be_bytes();
+    [
+        0x43, // READ TOC
+        0x00, // MSF = 0
+        0x05, // Format 0101b: CD-TEXT
+        0x00, 0x00, 0x00, 0x00,     // Track/Session 0
+        alloc[0], // Allocation length MSB
+        alloc[1], // Allocation length LSB
+        0x00,
+    ]
+}
+
 /// Decoded SCSI fixed-format sense data for mapping to domain `DriveError` (ADR-03).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScsiSense {

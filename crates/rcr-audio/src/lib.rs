@@ -2,6 +2,7 @@
 
 pub mod analysis;
 pub mod cue;
+pub mod derivatives;
 pub mod encoder;
 pub mod flac;
 pub mod image_cue;
@@ -16,6 +17,9 @@ pub use analysis::{
     analyze_lossless_file_listening_advice, format_peak_percent,
 };
 pub use cue::{CueTrackEntry, ParsedCueTrack, generate_per_file_cue, parse_and_validate_cue};
+pub use derivatives::{
+    DerivativeFormat, DerivativeOutput, is_ffmpeg_available, transcode_lossless_derivative,
+};
 pub use encoder::{AudioCodec, Encoder, Mp3Preset, StagedFile, TrackTags, hash_file_sha256};
 pub use flac::FlacEncoder;
 pub use image_cue::{

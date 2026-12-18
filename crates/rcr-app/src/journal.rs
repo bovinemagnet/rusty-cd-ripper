@@ -80,8 +80,11 @@ impl Journal {
             std::fs::create_dir_all(parent)?;
         }
         let conn = Connection::open(path)?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.busy_timeout(std::time::Duration::from_secs(15))?;
+        let current_mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0))?;
+        if !current_mode.eq_ignore_ascii_case("wal") {
+            conn.pragma_update(None, "journal_mode", "WAL")?;
+        }
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Self::migrate(conn, Some(path))
     }

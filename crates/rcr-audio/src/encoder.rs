@@ -69,6 +69,10 @@ pub struct TrackTags {
     pub isrc: String,
     pub musicbrainz_album_id: Option<String>,
     pub musicbrainz_track_id: Option<String>,
+    pub replaygain_track_gain: Option<String>,
+    pub replaygain_track_peak: Option<String>,
+    pub replaygain_album_gain: Option<String>,
+    pub replaygain_album_peak: Option<String>,
     pub cover_art: Option<CoverArt>,
 }
 
@@ -96,6 +100,10 @@ impl TrackTags {
             isrc: track.map(|t| t.isrc.value.clone()).unwrap_or_default(),
             musicbrainz_album_id: meta.release_mbid.clone(),
             musicbrainz_track_id: track.and_then(|t| t.recording_mbid.clone()),
+            replaygain_track_gain: None,
+            replaygain_track_peak: None,
+            replaygain_album_gain: None,
+            replaygain_album_peak: None,
             cover_art: meta.cover_art.clone(),
         }
     }

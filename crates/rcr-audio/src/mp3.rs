@@ -199,6 +199,24 @@ pub fn build_id3v24_tag(tags: &TrackTags) -> Vec<u8> {
         write_id3v24_frame(&mut frames, b"UFID", &payload);
     }
 
+    for (desc, val_opt) in [
+        ("REPLAYGAIN_TRACK_GAIN", &tags.replaygain_track_gain),
+        ("REPLAYGAIN_TRACK_PEAK", &tags.replaygain_track_peak),
+        ("REPLAYGAIN_ALBUM_GAIN", &tags.replaygain_album_gain),
+        ("REPLAYGAIN_ALBUM_PEAK", &tags.replaygain_album_peak),
+    ] {
+        if let Some(val) = val_opt
+            && !val.is_empty()
+        {
+            let mut payload = Vec::new();
+            payload.push(3u8);
+            payload.extend_from_slice(desc.as_bytes());
+            payload.push(0);
+            payload.extend_from_slice(val.as_bytes());
+            write_id3v24_frame(&mut frames, b"TXXX", &payload);
+        }
+    }
+
     if let Some(ref cover) = tags.cover_art {
         let mut payload = Vec::new();
         payload.push(3u8); // UTF-8

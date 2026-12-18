@@ -266,6 +266,18 @@ fn build_vorbis_comment_payload(tags: &TrackTags) -> Vec<u8> {
     if let Some(ref mb_trk) = tags.musicbrainz_track_id {
         push_non_empty("MUSICBRAINZ_TRACKID", mb_trk);
     }
+    if let Some(ref v) = tags.replaygain_track_gain {
+        push_non_empty("REPLAYGAIN_TRACK_GAIN", v);
+    }
+    if let Some(ref v) = tags.replaygain_track_peak {
+        push_non_empty("REPLAYGAIN_TRACK_PEAK", v);
+    }
+    if let Some(ref v) = tags.replaygain_album_gain {
+        push_non_empty("REPLAYGAIN_ALBUM_GAIN", v);
+    }
+    if let Some(ref v) = tags.replaygain_album_peak {
+        push_non_empty("REPLAYGAIN_ALBUM_PEAK", v);
+    }
 
     let mut buf = Vec::new();
     buf.extend_from_slice(&(vendor.len() as u32).to_le_bytes());

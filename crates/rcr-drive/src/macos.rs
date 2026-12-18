@@ -505,6 +505,33 @@ impl MacOsOpticalDrive {
             Some(s.to_string())
         }
     }
+
+    /// Explicitly query CD-Text packs via `DKIOCCDREADTOC` format 0x05 (PRD §8 #4).
+    pub fn read_cdtext(&self) -> Option<rcr_core::CdTextData> {
+        let fd = self.fd().ok()?;
+        let mut buf = vec![0u8; 4096];
+        let mut req = DkCdReadToc {
+            format: 0x05, // kCDTOCFormatText
+            format_as_time: 0,
+            reserved0016: [0u8; 5],
+            address: 0,
+            reserved0064: [0u8; 6],
+            buffer_length: buf.len() as u16,
+            buffer: buf.as_mut_ptr() as *mut c_void,
+        };
+        // SAFETY: `req` matches `dk_cd_read_toc_t` and `buf` lives across the ioctl.
+        let rc = unsafe { libc::ioctl(fd, DKIOC_CD_READ_TOC, &mut req) };
+        if rc != 0 {
+            return None;
+        }
+        let actual = (req.buffer_length as usize).min(buf.len());
+        let parsed = rcr_core::parse_cdtext_bytes(&buf[..actual], true);
+        if parsed.valid_packs == 0 {
+            None
+        } else {
+            Some(parsed)
+        }
+    }
 }
 
 fn open_raw_cd_device(path: &PathBuf) -> Result<File, DriveError> {
