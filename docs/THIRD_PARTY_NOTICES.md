@@ -3,6 +3,14 @@
 Rusty CD Ripper is licensed under the Apache License, Version 2.0 (see [LICENSE](../LICENSE)).
 This application incorporates direct open-source Rust dependencies pinned in `Cargo.lock`:
 
+Development packages also contain `third-party/inventory.json` and a readable
+`third-party/README.md` beside the bundled `docs/` directory. These enumerate the
+external crates reported by the native Cargo build, including build scripts and
+proc macros, with their declared licences, enabled features, exact source archives,
+available notice files and outstanding review items. They do not assert that every
+compiled crate is linked into the executables or that distribution review is complete.
+The table below remains a direct-dependency overview.
+
 | Crate | Version | License | Purpose |
 |---|---|---|---|
 | `gpui` / `gpui_platform` | `0.3.0` | Apache-2.0 | Cross-platform desktop UI framework |

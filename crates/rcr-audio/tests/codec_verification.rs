@@ -247,6 +247,8 @@ fn cue_sheet_generation_and_parser_roundtrip() {
     meta.album_artist = EditableField::from_provider("Various Artists");
     meta.release_date = EditableField::from_provider("1998");
     meta.genre = EditableField::from_provider("Electronic");
+    meta.disc_number = 2;
+    meta.disc_total = 2;
     meta.is_compilation = true;
 
     let f1 = "01 - Artist A - Opening.flac";
@@ -275,6 +277,8 @@ fn cue_sheet_generation_and_parser_roundtrip() {
     assert!(generate_per_file_cue(&meta, "MBID", &entries[..1], false).is_err());
 
     let cue = generate_per_file_cue(&meta, "MBID", &entries, true).unwrap();
+    assert!(cue.contains("REM DISCNUMBER 2\n"));
+    assert!(cue.contains("REM TOTALDISCS 2\n"));
     let parsed = parse_and_validate_cue(&cue, Some(dir.path())).unwrap();
     assert_eq!(parsed.len(), 2);
     assert_eq!(parsed[0].file, f1);

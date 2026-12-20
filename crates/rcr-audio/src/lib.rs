@@ -7,6 +7,7 @@ pub mod encoder;
 pub mod flac;
 pub mod image_cue;
 pub mod mp3;
+pub mod publication;
 pub mod replaygain;
 pub mod spool;
 pub mod verify;
@@ -23,8 +24,9 @@ pub use derivatives::{
 pub use encoder::{AudioCodec, Encoder, Mp3Preset, StagedFile, TrackTags, hash_file_sha256};
 pub use flac::FlacEncoder;
 pub use image_cue::{
-    CoverageRegion, CoverageRegionKind, DiscCoverageMap, SingleImageBuildResult,
-    build_disc_coverage_map, build_single_image_from_manifest, generate_single_image_cue,
+    CoverageRegion, CoverageRegionKind, DiscCoverageMap, SingleImageBuildResult, SingleImagePhase,
+    build_disc_coverage_map, build_single_image_from_manifest,
+    build_single_image_from_manifest_cancellable, generate_single_image_cue,
 };
 pub use mp3::{Mp3Encoder, build_id3v24_tag};
 pub use replaygain::{

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 use thiserror::Error;
 
-pub const JOURNAL_SCHEMA_VERSION: i32 = 2;
+pub const JOURNAL_SCHEMA_VERSION: i32 = 3;
 
 #[derive(Debug, Error)]
 pub enum JournalError {
@@ -40,6 +40,8 @@ pub struct JobRecord {
     pub complete: bool,
     pub complete_lossless_archive: bool,
     pub pcm_anchor_sha256: Option<String>,
+    #[serde(default)]
+    pub settings_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -126,8 +128,13 @@ impl Journal {
                 && let Some(p) = db_path
                 && p.exists()
             {
-                let bak = p.with_extension(format!("sqlite.v{version}.bak"));
-                let _ = std::fs::copy(p, bak);
+                let mut bak = p.with_extension(format!("sqlite.v{version}.bak"));
+                if bak.exists() {
+                    bak =
+                        p.with_extension(format!("sqlite.v{version}.{}.bak", uuid::Uuid::new_v4()));
+                }
+                // Include committed WAL pages; copying only the main file can lose jobs.
+                conn.execute("VACUUM INTO ?1", params![bak.to_string_lossy()])?;
             }
 
             let tx = conn.transaction()?;
@@ -211,6 +218,15 @@ impl Journal {
                      PRAGMA user_version = 2;",
                 )?;
             }
+            tx.execute_batch(
+                "ALTER TABLE jobs ADD COLUMN settings_json TEXT;
+                 CREATE TABLE disc_metadata (
+                     toc_fingerprint TEXT PRIMARY KEY,
+                     metadata_json TEXT NOT NULL,
+                     baseline_json TEXT NOT NULL
+                 );
+                 PRAGMA user_version = 3;",
+            )?;
             tx.commit()?;
         }
 
@@ -252,13 +268,47 @@ impl Journal {
         }
     }
 
+    pub fn save_disc_metadata(
+        &self,
+        fingerprint: &str,
+        metadata: &rcr_core::AlbumMetadata,
+        baseline: &rcr_core::AlbumMetadata,
+    ) -> Result<(), JournalError> {
+        self.conn.execute(
+            "INSERT OR REPLACE INTO disc_metadata (toc_fingerprint, metadata_json, baseline_json) VALUES (?1, ?2, ?3)",
+            params![fingerprint, serde_json::to_string(metadata)?, serde_json::to_string(baseline)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_disc_metadata(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<(rcr_core::AlbumMetadata, rcr_core::AlbumMetadata)>, JournalError> {
+        let row: Option<(String, String)> = self
+            .conn
+            .query_row(
+                "SELECT metadata_json, baseline_json FROM disc_metadata WHERE toc_fingerprint = ?1",
+                params![fingerprint],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        row.map(|(metadata, baseline)| {
+            Ok((
+                serde_json::from_str(&metadata)?,
+                serde_json::from_str(&baseline)?,
+            ))
+        })
+        .transpose()
+    }
+
     pub fn create_job(&self, rec: &JobRecord) -> Result<(), JournalError> {
         self.conn.execute(
             "INSERT INTO jobs (
                 job_id, created_utc, updated_utc, drive_id, drive_profile_json,
                 toc_fingerprint, musicbrainz_disc_id, mode, phase, archive_dir,
-                manifest_path, complete, complete_lossless_archive, pcm_anchor_sha256
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+                manifest_path, complete, complete_lossless_archive, pcm_anchor_sha256, settings_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
             params![
                 rec.job_id,
                 rec.created_utc.to_rfc3339(),
@@ -278,6 +328,7 @@ impl Journal {
                     0i64
                 },
                 rec.pcm_anchor_sha256,
+                rec.settings_json,
             ],
         )?;
         Ok(())
@@ -321,7 +372,7 @@ impl Journal {
             .query_row(
                 "SELECT job_id, created_utc, updated_utc, drive_id, drive_profile_json,
                         toc_fingerprint, musicbrainz_disc_id, mode, phase, archive_dir,
-                        manifest_path, complete, complete_lossless_archive, pcm_anchor_sha256
+                        manifest_path, complete, complete_lossless_archive, pcm_anchor_sha256, settings_json
                  FROM jobs WHERE job_id = ?1",
                 params![job_id],
                 |r| {
@@ -340,6 +391,7 @@ impl Journal {
                         r.get::<_, i64>(11)?,
                         r.get::<_, i64>(12)?,
                         r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<String>>(14)?,
                     ))
                 },
             )
@@ -360,6 +412,7 @@ impl Journal {
             complete,
             complete_lossless,
             anchor,
+            settings_json,
         )) = row
         else {
             return Ok(None);
@@ -384,6 +437,7 @@ impl Journal {
             complete: complete != 0,
             complete_lossless_archive: complete_lossless != 0,
             pcm_anchor_sha256: anchor,
+            settings_json,
         }))
     }
 

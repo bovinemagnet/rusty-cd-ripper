@@ -33,6 +33,8 @@ pub fn generate_per_file_cue(
     }
 
     let mut out = String::new();
+    out.push_str(&format!("REM DISCNUMBER {}\n", metadata.disc_number));
+    out.push_str(&format!("REM TOTALDISCS {}\n", metadata.disc_total));
     if !metadata.genre.value.trim().is_empty() {
         out.push_str(&format!("REM GENRE {}\n", quote_cue(&metadata.genre.value)));
     }

@@ -14,6 +14,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Test release package evidence and validation
+        run: python -m unittest discover -s scripts/tests -v
       - name: Install pinned Rust toolchain (rust-toolchain.toml)
         uses: dtolnay/rust-toolchain@1.100.1
         with:
@@ -30,6 +35,12 @@ jobs:
         run: cargo test --workspace --features rcr-app/accuraterip-online --locked
       - name: Verify single GPUI version
         run: cargo tree -p rcr-desktop -i gpui
+      - name: Build and verify native macOS development package
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          python scripts/package-release.py --output target/packages/ci
+          python scripts/verify-package.py target/packages/ci/*/*.zip --smoke
 
   supply-chain:
     runs-on: ubuntu-latest

@@ -132,12 +132,18 @@ pub struct MusicBrainzClient {
 
 impl MusicBrainzClient {
     pub fn new(base_url: impl Into<String>, offline: bool) -> Result<Self, MusicBrainzError> {
-        Self::with_timing(
+        // All production clients share request-start spacing, including clients on other runtimes.
+        static LIMITER: std::sync::OnceLock<SerialRateLimiter> = std::sync::OnceLock::new();
+        let mut client = Self::with_timing(
             base_url,
             offline,
             Duration::from_secs(1),
             Duration::from_millis(250),
-        )
+        )?;
+        client.limiter = LIMITER
+            .get_or_init(|| SerialRateLimiter::new(Duration::from_secs(1)))
+            .clone();
+        Ok(client)
     }
 
     pub fn with_timing(
@@ -1023,4 +1029,19 @@ fn url_encode_simple(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod shared_limiter_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn separate_production_clients_share_request_spacing() {
+        let lookup = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false).unwrap();
+        let enrichment = MusicBrainzClient::new(DEFAULT_MB_BASE_URL, false).unwrap();
+        lookup.limiter.acquire().await;
+        let start = Instant::now();
+        enrichment.limiter.acquire().await;
+        assert!(start.elapsed() >= Duration::from_millis(950));
+    }
 }

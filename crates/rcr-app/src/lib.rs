@@ -1,9 +1,14 @@
 //! Application service, SQLite journal, crash-safe publisher, scheduler, recovery, and offline verification.
 
+pub mod export;
 pub mod journal;
 pub mod publish;
 pub mod queue;
 pub mod service;
+
+pub use export::{
+    ExportError, ExportFile, ExportOutcome, ExportPhase, ExportReceipt, export_archive,
+};
 
 pub use journal::{
     ArtifactIntentRecord, JOURNAL_SCHEMA_VERSION, JobRecord, Journal, JournalError, TrackRunRecord,

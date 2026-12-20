@@ -8,6 +8,12 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum PublishError {
+    #[error("operation cancelled")]
+    Cancelled,
+    #[error(
+        "destination does not support atomic no-clobber publication; choose a local filesystem with hard-link support"
+    )]
+    AtomicCommitUnsupported,
     #[error("destination already exists (no-clobber refused overwrite): {0}")]
     TargetAlreadyExists(PathBuf),
     #[error("path escape or symlink redirection rejected: {0}")]
@@ -36,6 +42,8 @@ pub enum FailPoint {
     AfterFileCommit,
     BeforeManifestPublish,
     AfterManifestPublish,
+    /// Simulate a filesystem that cannot commit with atomic no-clobber semantics.
+    UnsupportedAtomicCommit,
 }
 
 /// Canonicalize root and ensure the target relative path stays strictly inside root without traversing symlinks (ADR-08 §1).
@@ -220,6 +228,27 @@ pub fn publish_file_no_clobber(
     allow_reconcile_same_hash: bool,
     fail_point: FailPoint,
 ) -> Result<(), PublishError> {
+    publish_file_no_clobber_cancellable(
+        staged_src,
+        dest,
+        expected_sha256,
+        allow_reconcile_same_hash,
+        fail_point,
+        &|| false,
+    )
+}
+
+pub(crate) fn publish_file_no_clobber_cancellable(
+    staged_src: &Path,
+    dest: &Path,
+    expected_sha256: &str,
+    allow_reconcile_same_hash: bool,
+    fail_point: FailPoint,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), PublishError> {
+    if cancelled() {
+        return Err(PublishError::Cancelled);
+    }
     if dest.exists() {
         if allow_reconcile_same_hash
             && let Ok((existing_sha, _)) = hash_file_sha256(dest)
@@ -250,12 +279,26 @@ pub fn publish_file_no_clobber(
             .create_new(true)
             .open(&tmp_path)?;
         let mut buf = [0u8; 64 * 1024];
+        let mut copied_hash = rcr_core::StreamingSha256::new();
         loop {
+            if cancelled() {
+                drop(tmp);
+                let _ = std::fs::remove_file(&tmp_path);
+                return Err(PublishError::Cancelled);
+            }
             let n = src.read(&mut buf)?;
             if n == 0 {
                 break;
             }
             tmp.write_all(&buf[..n])?;
+            copied_hash.update(&buf[..n]);
+        }
+        if copied_hash.finalize_hex() != expected_sha256 {
+            drop(tmp);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(PublishError::UnsafePath(
+                "staged file changed before publication".into(),
+            ));
         }
         tmp.flush()?;
         if fail_point == FailPoint::AfterTempWrite {
@@ -268,7 +311,15 @@ pub fn publish_file_no_clobber(
     }
 
     // Strict OS-level no-clobber commit via hard_link! Fails atomically if dest appeared concurrently.
-    let link_res = std::fs::hard_link(&tmp_path, dest);
+    if cancelled() {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(PublishError::Cancelled);
+    }
+    let link_res = if fail_point == FailPoint::UnsupportedAtomicCommit {
+        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
+    } else {
+        std::fs::hard_link(&tmp_path, dest)
+    };
     match link_res {
         Ok(()) => {
             let _ = std::fs::remove_file(&tmp_path);
@@ -278,23 +329,8 @@ pub fn publish_file_no_clobber(
             return Err(PublishError::TargetAlreadyExists(dest.to_path_buf()));
         }
         Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            // Network share / FAT32 / exFAT fallback (ADR-08 §3): atomic O_CREAT|O_EXCL copy from staged temp.
-            let mut src = File::open(&tmp_path)?;
-            let mut out = match OpenOptions::new().write(true).create_new(true).open(dest) {
-                Ok(f) => f,
-                Err(ce) if ce.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(PublishError::TargetAlreadyExists(dest.to_path_buf()));
-                }
-                Err(ce) => {
-                    let _ = std::fs::remove_file(&tmp_path);
-                    return Err(PublishError::Io(ce));
-                }
-            };
-            let _ = std::io::copy(&mut src, &mut out)?;
-            out.flush()?;
-            out.sync_all()?;
             let _ = std::fs::remove_file(&tmp_path);
+            return Err(PublishError::AtomicCommitUnsupported);
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);
@@ -364,7 +400,8 @@ pub fn publish_manifest_snapshot(
         ));
     }
 
-    if dest.exists() {
+    let replace_owned = dest.exists();
+    if replace_owned {
         let existing_raw = std::fs::read_to_string(dest)?;
         let existing: RipManifestV1 = serde_json::from_str(&existing_raw).map_err(|_| {
             PublishError::ManifestOwnedByAnotherJob {
@@ -380,7 +417,7 @@ pub fn publish_manifest_snapshot(
 
     let json = serde_json::to_string_pretty(manifest)
         .map_err(|e| PublishError::UnsafePath(e.to_string()))?;
-    publish_bytes_no_clobber(json.as_bytes(), dest, true)?;
+    publish_bytes_no_clobber(json.as_bytes(), dest, replace_owned)?;
 
     if fail_point == FailPoint::AfterManifestPublish {
         return Err(PublishError::InjectedCrash(FailPoint::AfterManifestPublish));
@@ -411,4 +448,44 @@ fn sync_dir_best_effort(dir: &Path) {
     }
     #[cfg(not(unix))]
     let _ = dir;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn cancelled_copy_and_unsupported_commit_never_expose_final_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("source");
+        let dest = dir.path().join("archive.flac");
+        std::fs::write(&src, vec![42; 256 * 1024]).unwrap();
+        let (sha, _) = hash_file_sha256(&src).unwrap();
+        let checks = Cell::new(0);
+        let cancelled = || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 4
+        };
+        assert!(matches!(
+            publish_file_no_clobber_cancellable(
+                &src,
+                &dest,
+                &sha,
+                false,
+                FailPoint::None,
+                &cancelled
+            ),
+            Err(PublishError::Cancelled)
+        ));
+        assert!(!dest.exists());
+        assert!(matches!(
+            publish_file_no_clobber(&src, &dest, &sha, false, FailPoint::UnsupportedAtomicCommit),
+            Err(PublishError::AtomicCommitUnsupported)
+        ));
+        assert!(!dest.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        publish_file_no_clobber(&src, &dest, &sha, false, FailPoint::None).unwrap();
+        assert_eq!(hash_file_sha256(&dest).unwrap().0, sha);
+    }
 }

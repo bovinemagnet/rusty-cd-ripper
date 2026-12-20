@@ -3,8 +3,8 @@ use clap::{Parser, Subcommand, ValueEnum};
 use rcr_app::{AppError, Journal, RipRequest, RipService};
 use rcr_audio::{
     AudioCodec, DerivativeFormat, Mp3Preset, analyze_lossless_file_listening_advice,
-    build_single_image_from_manifest, finalize_from_energies, measure_lossless_file_replaygain,
-    transcode_lossless_derivative,
+    build_single_image_from_manifest_cancellable, finalize_from_energies,
+    measure_lossless_file_replaygain, transcode_lossless_derivative,
 };
 use rcr_core::{
     AccurateRipStatus, AlbumMetadata, Drive, DriveError, ExtractionMode, ExtractionResult,
@@ -286,6 +286,14 @@ enum Commands {
         append: bool,
         #[arg(long)]
         offline: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Copy a FLAC/WAV archive offline, verifying files before publishing a new directory.
+    ExportArchive {
+        manifest: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -1381,6 +1389,33 @@ fn run(cli: Cli) -> u8 {
             }
         },
 
+        Commands::ExportArchive {
+            manifest,
+            output,
+            json,
+        } => {
+            let control = ExtractionControl::default();
+            install_sigint_cancel_hook(&control);
+            match rcr_app::export_archive(&manifest, &output, &control, |_, _| {}) {
+                Ok(result) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&result).unwrap());
+                    } else {
+                        println!("Verified export: {}", result.directory.display());
+                    }
+                    EXIT_OK
+                }
+                Err(error) => {
+                    eprintln!("error: {error}");
+                    match error {
+                        rcr_app::ExportError::Cancelled => EXIT_CANCELLED,
+                        rcr_app::ExportError::Invalid(_) => EXIT_INVALID_OR_UNSUPPORTED,
+                        rcr_app::ExportError::Integrity(_) => EXIT_INTEGRITY_OR_REFERENCE_CONFLICT,
+                        rcr_app::ExportError::Io(_) => EXIT_IO_FAILURE,
+                    }
+                }
+            }
+        }
         Commands::ExportScanner { manifest, json } => {
             let raw = match std::fs::read_to_string(&manifest) {
                 Ok(s) => s,
@@ -1419,25 +1454,38 @@ fn run(cli: Cli) -> u8 {
             manifest,
             output,
             json,
-        } => match build_single_image_from_manifest(&manifest, &output) {
-            Ok(res) => {
-                if json {
-                    println!("{}", serde_json::to_string_pretty(&res).unwrap());
-                } else {
-                    println!(
-                        "Built verified single-image FLAC ({} frames, PCM SHA-256 {}): {}",
-                        res.total_frames,
-                        res.combined_pcm_sha256,
-                        res.image_flac_path.display()
-                    );
+        } => {
+            let control = ExtractionControl::default();
+            install_sigint_cancel_hook(&control);
+            let mut last_phase = None;
+            let result = build_single_image_from_manifest_cancellable(
+                &manifest,
+                &output,
+                &|| control.is_cancelled(),
+                |phase, _| {
+                    if !json && last_phase != Some(phase) {
+                        eprintln!("{}…", phase.label());
+                    }
+                    last_phase = Some(phase);
+                },
+            );
+            match result {
+                Ok(res) => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&res).unwrap());
+                    } else {
+                        println!(
+                            "Built verified single-image FLAC ({} frames, PCM SHA-256 {}): {}",
+                            res.total_frames,
+                            res.combined_pcm_sha256,
+                            res.image_flac_path.display()
+                        );
+                    }
+                    EXIT_OK
                 }
-                EXIT_OK
+                Err(e) => map_app_error(AppError::Audio(e)),
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                EXIT_INTEGRITY_OR_REFERENCE_CONFLICT
-            }
-        },
+        }
 
         Commands::Replaygain {
             manifest,
@@ -1846,6 +1894,7 @@ fn map_drive_error(err: DriveError) -> u8 {
 fn map_app_error(err: AppError) -> u8 {
     eprintln!("error: {err}");
     match err {
+        AppError::Cancelled | AppError::Audio(rcr_audio::AudioError::Cancelled) => EXIT_CANCELLED,
         AppError::InvalidSelection(_)
         | AppError::Naming(_)
         | AppError::Drive(DriveError::Unsupported(_)) => EXIT_INVALID_OR_UNSUPPORTED,
@@ -1857,30 +1906,63 @@ fn map_app_error(err: AppError) -> u8 {
     }
 }
 
-#[cfg(unix)]
-static SIGINT_RECEIVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+#[cfg(any(unix, windows))]
+static INTERRUPT_RECEIVED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn handle_sigint(_sig: libc::c_int) {
-    SIGINT_RECEIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+    INTERRUPT_RECEIVED.store(true, std::sync::atomic::Ordering::SeqCst);
 }
 
-/// Wire SIGINT (Ctrl-C) into `ExtractionControl::cancel` so `rcr rip` finalizes the SQLite journal
-/// cleanly and exits with `EXIT_CANCELLED` (6) per Architecture §4 / FR-17.
+#[cfg(windows)]
+unsafe extern "system" fn handle_console_interrupt(event: u32) -> i32 {
+    // Win32 CTRL_C_EVENT / CTRL_BREAK_EVENT. Let the default handler deal with
+    // close/logoff/shutdown events, which have different lifetime guarantees.
+    if event == 0 || event == 1 {
+        INTERRUPT_RECEIVED.store(true, std::sync::atomic::Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
+}
+
+/// Wire console interruption into cooperative cancellation. Signal callbacks
+/// only set an atomic flag; filesystem cleanup stays on the normal worker path.
 fn install_sigint_cancel_hook(control: &ExtractionControl) {
+    #[cfg(any(unix, windows))]
+    INTERRUPT_RECEIVED.store(false, std::sync::atomic::Ordering::SeqCst);
     #[cfg(unix)]
+    unsafe {
+        libc::signal(
+            libc::SIGINT,
+            handle_sigint as *const () as libc::sighandler_t,
+        );
+    }
+    #[cfg(windows)]
     {
-        SIGINT_RECEIVED.store(false, std::sync::atomic::Ordering::SeqCst);
-        unsafe {
-            libc::signal(
-                libc::SIGINT,
-                handle_sigint as *const () as libc::sighandler_t,
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+        // SAFETY: the callback has the Win32 handler ABI and lives for the
+        // process lifetime. It performs only a lock-free atomic store.
+        if unsafe { SetConsoleCtrlHandler(Some(handle_console_interrupt), 1) } == 0 {
+            eprintln!(
+                "Could not install console cancellation handler: {}",
+                std::io::Error::last_os_error()
             );
         }
+    }
+    #[cfg(any(unix, windows))]
+    {
         let cancel_flag = control.cancel.clone();
         std::thread::spawn(move || {
             while !cancel_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                if SIGINT_RECEIVED.load(std::sync::atomic::Ordering::SeqCst) {
+                if INTERRUPT_RECEIVED.load(std::sync::atomic::Ordering::SeqCst) {
                     cancel_flag.store(true, std::sync::atomic::Ordering::SeqCst);
                     break;
                 }
@@ -1888,7 +1970,7 @@ fn install_sigint_cancel_hook(control: &ExtractionControl) {
             }
         });
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = control;
     }

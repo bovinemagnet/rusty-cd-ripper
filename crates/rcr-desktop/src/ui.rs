@@ -1,3 +1,4 @@
+use crate::archive_export::ArchiveExportState;
 use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMode};
 use gpui::{
     Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Window, div, img,
@@ -118,7 +119,7 @@ impl RustyCdRipperView {
                 cx.notify();
             }
             "escape" => {
-                if self.controller.is_ripping {
+                if self.controller.is_ripping || self.controller.is_exporting() {
                     self.controller.request_cancel();
                     cx.notify();
                 }
@@ -472,6 +473,7 @@ impl RustyCdRipperView {
                             );
                             meta.cover_art = Some(cover);
                         }
+                        view.controller.persist_metadata();
                     }
                     Err(e) => {
                         // FR-12: Missing or invalid artwork leaves audio and metadata completely unaffected.
@@ -522,7 +524,11 @@ impl RustyCdRipperView {
     }
 
     fn start_background_rip(&mut self, cx: &mut Context<Self>) {
-        if self.controller.is_ripping {
+        if !self.controller.can_rip() {
+            if !self.controller.is_ripping && !self.controller.is_exporting() {
+                self.controller.status_banner = "Select at least one track to rip".into();
+                cx.notify();
+            }
             return;
         }
         let Ok(mut drive) = self.controller.open_active_drive() else {
@@ -605,7 +611,14 @@ impl RustyCdRipperView {
                         Err(e) => {
                             view.controller.is_ripping = false;
                             view.controller.is_paused = false;
-                            view.controller.active_phase_label = "Failed".into();
+                            view.controller.active_phase_label =
+                                if matches!(e, rcr_app::AppError::Cancelled) {
+                                    "Cancelled"
+                                } else {
+                                    "Failed"
+                                }
+                                .into();
+                            view.controller.refresh_history();
                             view.controller.status_banner = format!("Extraction failed: {e}");
                         }
                     }
@@ -829,11 +842,132 @@ impl RustyCdRipperView {
         .detach();
     }
 
+    /// Ask for a new directory without creating it; the shared exporter owns all
+    /// validation and publication.
+    fn choose_archive_export_destination(
+        &mut self,
+        manifest_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .controller
+            .prepare_archive_export(manifest_path.clone())
+        {
+            return;
+        }
+        let album = manifest_path.parent().unwrap_or(std::path::Path::new("."));
+        let parent = album.parent().unwrap_or(album);
+        let name = format!(
+            "{} - verified copy",
+            album.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let picker = cx.prompt_for_new_path(parent, Some(&name));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let selection = picker.await;
+            let _ =
+                this.update(cx, |view, cx| {
+                    match selection {
+                        Ok(Ok(Some(destination))) => {
+                            view.start_background_archive_export(destination, cx)
+                        }
+                        Ok(Ok(None)) => view.controller.cancel_export_selection(),
+                        Ok(Err(error)) => view.controller.finish_archive_export(Err(
+                            rcr_app::ExportError::Invalid(format!("destination picker: {error}")),
+                        )),
+                        Err(_) => view.controller.cancel_export_selection(),
+                    }
+                    cx.notify();
+                });
+        })
+        .detach();
+    }
+
+    fn start_background_archive_export(
+        &mut self,
+        destination: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.controller.begin_archive_export(destination) else {
+            return;
+        };
+        self.run_background_output(
+            job.control.clone(),
+            move |report| job.run(|phase, path| report((phase, path.to_path_buf()))),
+            |controller, (phase, path)| controller.apply_export_progress(phase, &path),
+            |controller, result| controller.finish_archive_export(result),
+            cx,
+        );
+    }
+
+    /// Run disk/codec work off the UI thread, with one bounded progress slot and
+    /// at most ten UI updates per second. Dropping the view requests cancellation
+    /// and leaves the worker alive long enough to clean its staging directory.
+    fn run_background_output<T: Send + Unpin + 'static, P: Send + 'static>(
+        &mut self,
+        control: rcr_drive::ExtractionControl,
+        run: impl FnOnce(&mut dyn FnMut(P)) -> T + Send + 'static,
+        apply: impl Fn(&mut DesktopController, P) + 'static,
+        finish: impl FnOnce(&mut DesktopController, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_progress = latest.clone();
+        let mut worker = cx.background_executor().spawn(async move {
+            run(&mut |progress| {
+                *worker_progress.lock().unwrap() = Some(progress);
+            })
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            use std::future::Future;
+            use std::pin::Pin;
+            use std::task::Poll;
+            let mut finish = Some(finish);
+            loop {
+                let mut tick = cx.background_executor().timer(Duration::from_millis(100));
+                let result = std::future::poll_fn(|context| {
+                    if let Poll::Ready(result) = Pin::new(&mut worker).poll(context) {
+                        return Poll::Ready(Some(result));
+                    }
+                    if Pin::new(&mut tick).poll(context).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await;
+                let progress = latest.lock().unwrap().take();
+                let finished = result.is_some();
+                let updated = this.update(cx, |view, cx| {
+                    if let Some(progress) = progress {
+                        apply(&mut view.controller, progress);
+                    }
+                    if let Some(result) = result {
+                        finish.take().unwrap()(&mut view.controller, result);
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+                if updated.is_err() {
+                    control.cancel.store(true, Ordering::SeqCst);
+                    let _ = worker.await;
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn start_background_reverify_manifest(
         &mut self,
         manifest_path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
+        if self.controller.is_exporting() {
+            return;
+        }
         let journal_path = self.controller.journal_path.clone();
         self.controller.status_banner = format!(
             "Verifying saved lossless files offline: {} (background)...",
@@ -1049,6 +1183,9 @@ impl RustyCdRipperView {
     }
 
     fn start_background_single_image(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_ripping || self.controller.is_exporting() {
+            return;
+        }
         let Some(mp) = self
             .controller
             .last_outcome
@@ -1067,36 +1204,16 @@ impl RustyCdRipperView {
             .unwrap_or(&self.controller.archive_root)
             .join("Images")
             .join(mp.parent().and_then(|p| p.file_name()).unwrap_or_default());
-        self.controller.status_banner =
-            "Building verified single-image FLAC + CUE (background)...".into();
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { rcr_audio::build_single_image_from_manifest(&mp, &out_dir) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                match res {
-                    Ok(img_res) => {
-                        view.controller.last_single_image_path =
-                            Some(img_res.image_flac_path.clone());
-                        view.controller.status_banner = format!(
-                            "Built verified single-image FLAC + CUE ({} frames, PCM SHA-256 {}) at {}",
-                            img_res.total_frames,
-                            &img_res.combined_pcm_sha256[..12],
-                            img_res.image_flac_path.display()
-                        );
-                    }
-                    Err(e) => {
-                        view.controller.status_banner =
-                            format!("Single-image export unavailable: {e}");
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let Some(job) = self.controller.begin_single_image(mp, out_dir) else {
+            return;
+        };
+        self.run_background_output(
+            job.control.clone(),
+            move |report| job.run(|phase, path| report((phase, path.to_path_buf()))),
+            |controller, (phase, path)| controller.apply_image_progress(phase, &path),
+            |controller, result| controller.finish_single_image(result),
+            cx,
+        );
     }
 
     fn render_first_run(
@@ -1518,6 +1635,14 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-image")
+                            .debug_selector(|| "build-image".into())
+                            .opacity(
+                                if self.controller.is_ripping || self.controller.is_exporting() {
+                                    0.5
+                                } else {
+                                    1.0
+                                },
+                            )
                             .cursor_pointer()
                             .px_3()
                             .py_1()
@@ -1727,6 +1852,41 @@ impl RustyCdRipperView {
                     ),
             );
 
+        if let Some(state) = &self.controller.archive_export {
+            let mut export_panel = div()
+                .p_3()
+                .bg(rgb(surface))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().child(state.description()))
+                .child(div().text_sm().text_color(rgb(muted)).child(
+                    "The copy is checked offline. Original extraction results are preserved.",
+                ));
+            if let ArchiveExportState::Completed(outcome) = state {
+                let directory = outcome.directory.clone();
+                export_panel = export_panel.child(
+                    div()
+                        .id("btn-open-export")
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .bg(rgb(btn_bg))
+                        .child("Open Export")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = open_folder_in_os(&directory) {
+                                this.controller.status_banner =
+                                    format!("Could not open export: {error}");
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            panel = panel.child(export_panel);
+        }
+
         if self.controller.history.is_empty() {
             panel = panel.child(
                 div()
@@ -1777,6 +1937,26 @@ impl RustyCdRipperView {
                             })),
                     );
                 if let Some(mp) = manifest_opt {
+                    let export_manifest = mp.clone();
+                    let export_enabled =
+                        !self.controller.is_ripping && !self.controller.is_exporting();
+                    actions = actions.child(
+                        div()
+                            .id(("hist-export", hi))
+                            .debug_selector(move || format!("hist-export-{hi}"))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(btn_bg))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .opacity(if export_enabled { 1.0 } else { 0.5 })
+                            .child("Export Verified Copy…")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_archive_export_destination(export_manifest.clone(), cx);
+                            })),
+                    );
                     actions = actions.child(
                         div()
                             .id(("hist-verify", hi))
@@ -1800,8 +1980,8 @@ impl RustyCdRipperView {
                         .border_1()
                         .border_color(rgb(border))
                         .flex()
-                        .justify_between()
-                        .items_center()
+                        .flex_col()
+                        .items_start()
                         .gap_2()
                         .child(format!(
                             "{} | {} | {:?} | {:?} | complete={} | {}",
@@ -2095,7 +2275,23 @@ impl Render for RustyCdRipperView {
                                 cx.notify();
                             })),
                     )
-                    .child(if self.controller.is_ripping {
+                    .child(if self.controller.is_building_image() {
+                        div().child(div().id("btn-cancel-image").debug_selector(|| "cancel-image".into()).cursor_pointer()
+                            .px_3().py_1().rounded_md().bg(rgb(0x7F1D1D)).text_color(rgb(0xFFFFFF))
+                            .child("Cancel Image")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cancel_single_image();
+                                cx.notify();
+                            })))
+                    } else if matches!(self.controller.archive_export, Some(ArchiveExportState::Running { .. })) {
+                        div().child(div().id("btn-cancel-export").debug_selector(|| "cancel-export".into()).cursor_pointer()
+                            .px_3().py_1().rounded_md().bg(rgb(0x7F1D1D)).text_color(rgb(0xFFFFFF))
+                            .child("Cancel Export")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cancel_archive_export();
+                                cx.notify();
+                            })))
+                    } else if self.controller.is_ripping {
                         div()
                             .flex()
                             .gap_2()
@@ -2142,7 +2338,7 @@ impl Render for RustyCdRipperView {
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgb(accent))
+                                .bg(rgb(if self.controller.can_rip() { accent } else { btn_bg }))
                                 .text_color(rgb(0xFFFFFF))
                                 .child(match self.controller.mode {
                                     ExtractionMode::Secure => "Rip (Secure)",

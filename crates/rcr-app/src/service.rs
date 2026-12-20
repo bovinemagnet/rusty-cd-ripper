@@ -1,8 +1,8 @@
 use crate::journal::{ArtifactIntentRecord, JobRecord, Journal, JournalError, TrackRunRecord};
 use crate::publish::{
     FailPoint, PublishError, cleanup_stale_temp_files, preflight_capacity_for_paths,
-    publish_bytes_no_clobber, publish_file_no_clobber, publish_manifest_snapshot,
-    resolve_safe_destination, verify_job_owns_directory,
+    publish_bytes_no_clobber, publish_file_no_clobber, publish_file_no_clobber_cancellable,
+    publish_manifest_snapshot, resolve_safe_destination, verify_job_owns_directory,
 };
 use chrono::Utc;
 use rcr_audio::{
@@ -24,6 +24,7 @@ use rcr_drive::{ExtractionControl, TrackExtractor};
 use rcr_providers::{
     AccurateRipPressing, compare_track_against_pressings, offline_accuraterip_manifest,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -32,6 +33,8 @@ use uuid::Uuid;
 
 #[derive(Debug, Error)]
 pub enum AppError {
+    #[error("operation cancelled")]
+    Cancelled,
     #[error("drive '{0}' is busy with another active job (FR-01 single-job lock)")]
     DriveBusy(String),
     #[error("eject blocked while extraction is active on drive '{0}'")]
@@ -169,6 +172,22 @@ impl RipRequest {
     }
 }
 
+/// Frozen output and extraction choices. Fault injection and transient UI controls are excluded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct JobSettings {
+    mode: ExtractionMode,
+    targets: Vec<AudioCodec>,
+    archive_root: PathBuf,
+    wav_root: PathBuf,
+    portable_root: PathBuf,
+    selected_tracks: Vec<TrackNumber>,
+    metadata: AlbumMetadata,
+    naming: NamingTemplate,
+    policy: SecurePolicyConfig,
+    write_cover_sidecar: bool,
+    dry_run_no_publish: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct RipOutcome {
     pub job_id: String,
@@ -208,6 +227,32 @@ impl RipService {
         &self.locks
     }
 
+    pub fn resume_request(&self, job_id: &str) -> Result<RipRequest, AppError> {
+        let job = self
+            .journal
+            .get_job(job_id)?
+            .ok_or_else(|| AppError::JobNotFound(job_id.into()))?;
+        let settings: JobSettings =
+            serde_json::from_str(job.settings_json.as_deref().ok_or_else(|| {
+                AppError::SessionIdentityMismatch(
+                    "legacy job has no frozen settings; start a new job".into(),
+                )
+            })?)?;
+        let mut req = RipRequest::default_secure_flac(settings.archive_root);
+        req.mode = settings.mode;
+        req.targets = settings.targets;
+        req.wav_root = Some(settings.wav_root);
+        req.portable_root = Some(settings.portable_root);
+        req.selected_tracks = Some(settings.selected_tracks);
+        req.metadata = Some(settings.metadata);
+        req.naming = settings.naming;
+        req.policy_config = settings.policy;
+        req.write_cover_sidecar = settings.write_cover_sidecar;
+        req.dry_run_no_publish = settings.dry_run_no_publish;
+        req.resume_job_id = Some(job_id.into());
+        Ok(req)
+    }
+
     pub fn safe_eject(&self, drive: &mut dyn Drive) -> Result<(), AppError> {
         self.locks.guard_eject(drive.id())?;
         drive.eject()?;
@@ -224,6 +269,74 @@ impl RipService {
         mut on_event: Option<&mut dyn FnMut(&JobEvent)>,
     ) -> Result<RipOutcome, AppError> {
         let _drive_guard = self.locks.try_lock(drive.id())?;
+        if control.is_cancelled() {
+            return Err(AppError::Cancelled);
+        }
+        let mut last_event = None;
+        let mut forward = |ev: &JobEvent| {
+            last_event = Some(ev.clone());
+            if let Some(cb) = on_event.as_mut() {
+                cb(ev);
+            }
+        };
+        let result = self.run_rip_inner(drive, req, control, Some(&mut forward));
+        if matches!(
+            &result,
+            Err(AppError::Cancelled
+                | AppError::Extract(rcr_drive::ExtractError::Cancelled)
+                | AppError::Audio(AudioError::Cancelled)
+                | AppError::Publish(PublishError::Cancelled))
+        ) {
+            if let Some(mut ev) = last_event {
+                self.journal.update_job_status(
+                    &ev.job_id,
+                    JobPhase::Cancelled,
+                    None,
+                    false,
+                    false,
+                    None,
+                )?;
+                for mut run in self.journal.get_track_runs(&ev.job_id)? {
+                    if matches!(
+                        run.phase,
+                        JobPhase::Reading
+                            | JobPhase::Comparing
+                            | JobPhase::Accepted
+                            | JobPhase::Encoding
+                            | JobPhase::Validating
+                            | JobPhase::Publishing
+                            | JobPhase::Retrying
+                    ) {
+                        run.phase = JobPhase::Cancelled;
+                        run.result = Some(ExtractionResult::Cancelled);
+                        self.journal.upsert_track_run(&run)?;
+                    }
+                }
+                ev.seq += 1;
+                ev.timestamp_utc = Utc::now();
+                ev.track = None;
+                ev.kind = EventKind::JobFinished {
+                    phase: JobPhase::Cancelled,
+                    complete: false,
+                };
+                self.journal
+                    .append_event(&ev.job_id, ev.seq, &serde_json::to_string(&ev)?)?;
+                if let Some(cb) = on_event.as_mut() {
+                    cb(&ev);
+                }
+            }
+            return Err(AppError::Cancelled);
+        }
+        result
+    }
+
+    fn run_rip_inner(
+        &self,
+        drive: &mut dyn Drive,
+        req: &RipRequest,
+        control: &ExtractionControl,
+        mut on_event: Option<&mut dyn FnMut(&JobEvent)>,
+    ) -> Result<RipOutcome, AppError> {
         let profile = drive.profile();
         // Never overwrite a calibrated/known profile in SQLite with an uncalibrated default profile!
         let existing_profile = self
@@ -247,7 +360,13 @@ impl RipService {
         let all_audio_tracks: Vec<TrackNumber> =
             layout.audio_tracks.iter().map(|t| t.number).collect();
         let selected_tracks = match &req.selected_tracks {
-            Some(sel) if !sel.is_empty() => {
+            Some(sel) => {
+                if sel.is_empty() || sel.iter().copied().collect::<HashSet<_>>().len() != sel.len()
+                {
+                    return Err(AppError::InvalidSelection(
+                        "select at least one track, without duplicates".into(),
+                    ));
+                }
                 for &t in sel {
                     if layout.track(t).is_none() {
                         return Err(AppError::InvalidSelection(format!(
@@ -303,6 +422,20 @@ impl RipService {
                 .join("Portable")
         });
 
+        let settings = JobSettings {
+            mode: req.mode,
+            targets: req.targets.clone(),
+            archive_root: std::path::absolute(&req.archive_root)?,
+            wav_root: std::path::absolute(&sibling_wav_root)?,
+            portable_root: std::path::absolute(&portable_root_resolved)?,
+            selected_tracks: selected_tracks.clone(),
+            metadata: metadata.clone(),
+            naming: req.naming.clone(),
+            policy: req.policy_config.clone(),
+            write_cover_sidecar: req.write_cover_sidecar,
+            dry_run_no_publish: req.dry_run_no_publish,
+        };
+
         // Preflight capacity check (PRD §7: never assume FLAC compression savings; 2x PCM for Test & Copy)
         let total_selected_frames: u64 = selected_tracks
             .iter()
@@ -310,10 +443,11 @@ impl RipService {
             .map(|t| t.frames)
             .sum();
         let pcm_bytes_total = total_selected_frames * (BYTES_PER_FRAME as u64);
-        let spool_multiplier = if req.mode == ExtractionMode::TestAndCopy {
-            2u64
-        } else {
-            1u64
+        // Includes raw/corrected spools, spilled candidate evidence, and staged copies.
+        let spool_multiplier = match req.mode {
+            ExtractionMode::TestAndCopy => 9u64,
+            ExtractionMode::Secure => 8u64,
+            ExtractionMode::Burst => 3u64,
         };
         let required_capacity =
             pcm_bytes_total.saturating_mul(spool_multiplier + req.targets.len().max(1) as u64);
@@ -333,83 +467,109 @@ impl RipService {
         )?;
 
         // Check resume identity or create a new job (FR-16, ADR-08 §4)
-        let (job_id, existing_completed_tracks, existing_artifacts_by_track) =
-            if let Some(ref resume_id) = req.resume_job_id {
-                let prev = self
-                    .journal
-                    .get_job(resume_id)?
-                    .ok_or_else(|| AppError::JobNotFound(resume_id.clone()))?;
-                if prev.toc_fingerprint != layout.toc_fingerprint {
-                    return Err(AppError::SessionIdentityMismatch(
-                        "inserted disc TOC fingerprint differs from original session".into(),
+        let (job_id, existing_completed_tracks, existing_artifacts_by_track) = if let Some(
+            ref resume_id,
+        ) =
+            req.resume_job_id
+        {
+            let prev = self
+                .journal
+                .get_job(resume_id)?
+                .ok_or_else(|| AppError::JobNotFound(resume_id.clone()))?;
+            if prev.toc_fingerprint != layout.toc_fingerprint {
+                return Err(AppError::SessionIdentityMismatch(
+                    "inserted disc TOC fingerprint differs from original session".into(),
+                ));
+            }
+            let prev_profile: rcr_core::DriveProfile =
+                serde_json::from_str(&prev.drive_profile_json)?;
+            if prev_profile.key != profile.key
+                || prev_profile.caps != profile.caps
+                || prev_profile.offset.effective_frames() != profile.offset.effective_frames()
+                || prev_profile.offset.source() != profile.offset.source()
+                || prev_profile.offset.is_known() != profile.offset.is_known()
+                || prev_profile.engine_version != profile.engine_version
+            {
+                return Err(AppError::SessionIdentityMismatch(
+                        "drive identity, correction, or capability evidence changed since original session".into(),
                     ));
-                }
-                let prev_profile: rcr_core::DriveProfile =
-                    serde_json::from_str(&prev.drive_profile_json)?;
-                if prev_profile.key != profile.key {
-                    return Err(AppError::SessionIdentityMismatch(
-                        "drive hardware/firmware identity changed since original session".into(),
-                    ));
-                }
-                if prev.mode != req.mode {
-                    return Err(AppError::SessionIdentityMismatch(
-                        "extraction mode changed on resume".into(),
-                    ));
-                }
+            }
+            if prev.mode != req.mode {
+                return Err(AppError::SessionIdentityMismatch(
+                    "extraction mode changed on resume".into(),
+                ));
+            }
 
-                // Reconcile any orphaned temp files from a crash during publication!
-                if archive_album_dir.exists() {
-                    cleanup_stale_temp_files(&archive_album_dir);
-                }
+            let saved_settings: JobSettings =
+                serde_json::from_str(prev.settings_json.as_deref().ok_or_else(|| {
+                    AppError::SessionIdentityMismatch(
+                        "legacy job has no frozen settings; start a new job".into(),
+                    )
+                })?)?;
+            if saved_settings != settings {
+                return Err(AppError::SessionIdentityMismatch(
+                        "settings changed; restore the original selection, metadata, targets, paths, and policy before resuming".into(),
+                    ));
+            }
+            if prev.pcm_anchor_sha256.is_none() {
+                return Err(AppError::SessionIdentityMismatch(
+                    "original disc identity could not be confirmed; start a new job".into(),
+                ));
+            }
 
-                // Verify distributed PCM anchor if present (ADR-08 §4: TOC alone cannot distinguish pressings!)
-                if let Some(ref expected_anchor) = prev.pcm_anchor_sha256 {
-                    let current_anchor = compute_disc_pcm_anchor(drive, &snapshot)?;
-                    if &current_anchor != expected_anchor {
-                        return Err(AppError::SessionIdentityMismatch(
+            // Reconcile any orphaned temp files from a crash during publication!
+            if archive_album_dir.exists() {
+                cleanup_stale_temp_files(&archive_album_dir);
+            }
+
+            // Verify distributed PCM anchor if present (ADR-08 §4: TOC alone cannot distinguish pressings!)
+            if let Some(ref expected_anchor) = prev.pcm_anchor_sha256 {
+                let current_anchor = compute_disc_pcm_anchor(drive, &snapshot)?;
+                if &current_anchor != expected_anchor {
+                    return Err(AppError::SessionIdentityMismatch(
                         "disc PCM anchor mismatch: different pressing with identical TOC detected"
                             .into(),
                     ));
-                    }
                 }
+            }
 
-                let runs = self.journal.get_track_runs(resume_id)?;
-                let mut completed_map: BTreeMap<TrackNumber, TrackRunRecord> = BTreeMap::new();
-                for r in runs {
-                    if r.phase == JobPhase::Saved && r.pcm_sha256.is_some() {
-                        completed_map.insert(r.track_number, r);
-                    }
+            let runs = self.journal.get_track_runs(resume_id)?;
+            let mut completed_map: BTreeMap<TrackNumber, TrackRunRecord> = BTreeMap::new();
+            for r in runs {
+                if r.phase == JobPhase::Saved && r.pcm_sha256.is_some() {
+                    completed_map.insert(r.track_number, r);
                 }
-                let arts = self.journal.get_artifacts(resume_id)?;
-                let mut arts_map: BTreeMap<TrackNumber, Vec<ArtifactIntentRecord>> =
-                    BTreeMap::new();
-                for a in arts {
-                    arts_map.entry(a.track_number).or_default().push(a);
-                }
-                (resume_id.clone(), completed_map, arts_map)
-            } else {
-                let new_id = Uuid::new_v4().to_string();
-                let now = Utc::now();
-                let anchor = compute_disc_pcm_anchor(drive, &snapshot).ok();
-                let rec = JobRecord {
-                    job_id: new_id.clone(),
-                    created_utc: now,
-                    updated_utc: now,
-                    drive_id: drive.id().to_string(),
-                    drive_profile_json: serde_json::to_string(&profile)?,
-                    toc_fingerprint: layout.toc_fingerprint.clone(),
-                    musicbrainz_disc_id: mb_disc_id.clone(),
-                    mode: req.mode,
-                    phase: JobPhase::Planned,
-                    archive_dir: archive_album_dir.display().to_string(),
-                    manifest_path: None,
-                    complete: false,
-                    complete_lossless_archive: false,
-                    pcm_anchor_sha256: anchor,
-                };
-                self.journal.create_job(&rec)?;
-                (new_id, BTreeMap::new(), BTreeMap::new())
+            }
+            let arts = self.journal.get_artifacts(resume_id)?;
+            let mut arts_map: BTreeMap<TrackNumber, Vec<ArtifactIntentRecord>> = BTreeMap::new();
+            for a in arts {
+                arts_map.entry(a.track_number).or_default().push(a);
+            }
+            (resume_id.clone(), completed_map, arts_map)
+        } else {
+            let new_id = Uuid::new_v4().to_string();
+            let now = Utc::now();
+            let anchor = compute_disc_pcm_anchor(drive, &snapshot).ok();
+            let rec = JobRecord {
+                job_id: new_id.clone(),
+                created_utc: now,
+                updated_utc: now,
+                drive_id: drive.id().to_string(),
+                drive_profile_json: serde_json::to_string(&profile)?,
+                toc_fingerprint: layout.toc_fingerprint.clone(),
+                musicbrainz_disc_id: mb_disc_id.clone(),
+                mode: req.mode,
+                phase: JobPhase::Planned,
+                archive_dir: archive_album_dir.display().to_string(),
+                manifest_path: None,
+                complete: false,
+                complete_lossless_archive: false,
+                pcm_anchor_sha256: anchor,
+                settings_json: Some(serde_json::to_string(&settings)?),
             };
+            self.journal.create_job(&rec)?;
+            (new_id, BTreeMap::new(), BTreeMap::new())
+        };
 
         let mut events_log: Vec<JobEvent> = Vec::new();
         let mut coalescer = ProgressCoalescer::new(snapshot.media_generation);
@@ -831,6 +991,9 @@ impl RipService {
                 track.is_last_audio,
             )?;
             outcome.stream_pcm_chunks::<AudioError, _>(64 * 1024, |chunk| {
+                if control.is_cancelled() {
+                    return Err(AudioError::Cancelled);
+                }
                 if let Some(ref mut calc) = ctdb_calc {
                     calc.update_pcm_bytes(chunk);
                 }
@@ -872,6 +1035,9 @@ impl RipService {
 
                 // Encode and validate each requested target sequentially from the SAME accepted PCM spool (ADR-07)!
                 for &codec in &req.targets {
+                    if control.is_cancelled() {
+                        return Err(AppError::Cancelled);
+                    }
                     match codec {
                         AudioCodec::Flac | AudioCodec::Wav => {
                             let use_sibling_wav = codec == AudioCodec::Wav && has_flac;
@@ -910,8 +1076,14 @@ impl RipService {
                                 AudioCodec::Wav => Box::new(WavEncoder::create(&staged_path)?),
                                 AudioCodec::Mp3(_) => unreachable!(),
                             };
-                            spool.stream_frames(4096, |frames| encoder.write_frames(frames))?;
-                            let staged = encoder.finish()?;
+                            spool.stream_frames(4096, |frames| {
+                                control.wait_while_paused();
+                                if control.is_cancelled() {
+                                    return Err(AudioError::Cancelled);
+                                }
+                                encoder.write_frames(frames)
+                            })?;
+                            let staged = encoder.finish_cancellable(&|| control.is_cancelled())?;
 
                             emit(
                                 Some(track_num),
@@ -921,11 +1093,13 @@ impl RipService {
                             );
 
                             // FR-08: Always reopen & decode final staged lossless output and compare complete PCM!
-                            let verified = verify_lossless_against_source(
-                                &staged.path,
-                                &pcm_sha256,
-                                track.frames,
-                            )?;
+                            let verified =
+                                rcr_audio::verify::verify_lossless_against_source_cancellable(
+                                    &staged.path,
+                                    &pcm_sha256,
+                                    track.frames,
+                                    &|| control.is_cancelled(),
+                                )?;
 
                             emit(
                                 Some(track_num),
@@ -933,6 +1107,10 @@ impl RipService {
                                     phase: JobPhase::Publishing,
                                 },
                             );
+
+                            if control.is_cancelled() {
+                                return Err(AppError::Cancelled);
+                            }
 
                             let dest = resolve_safe_destination(
                                 &target_root,
@@ -960,12 +1138,13 @@ impl RipService {
                                 committed: false,
                             })?;
 
-                            publish_file_no_clobber(
+                            publish_file_no_clobber_cancellable(
                                 &staged.path,
                                 &dest,
                                 &verified.file_sha256,
                                 req.resume_job_id.is_some(),
                                 req.fail_point,
+                                &|| control.is_cancelled(),
                             )?;
 
                             self.journal.mark_artifact_committed(
@@ -1030,6 +1209,7 @@ impl RipService {
                                     &port_root,
                                     staging_dir.path(),
                                     req.resume_job_id.is_some(),
+                                    control,
                                 ) {
                                     Ok((dir, rel_mp3, sha, bytes, decoded_frames)) => {
                                         portable_album_dir = Some(dir);
@@ -1044,6 +1224,9 @@ impl RipService {
                                         }));
                                     }
                                     Err(err) => {
+                                        if control.is_cancelled() {
+                                            return Err(AppError::Cancelled);
+                                        }
                                         let msg = format!(
                                             "Portable MP3 ({}) failed for track {:02} (lossless archive intact): {err}",
                                             preset.label(),
@@ -1059,6 +1242,9 @@ impl RipService {
                 }
             }
 
+            if control.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
             let t_meta = metadata.tracks.iter().find(|t| t.number == track_num);
             cue_entries.push(CueTrackEntry {
                 number: track_num,
@@ -1133,6 +1319,10 @@ impl RipService {
                     retries: outcome.retries,
                 },
             );
+        }
+
+        if control.is_cancelled() && !any_cancelled {
+            return Err(AppError::Cancelled);
         }
 
         let mut backends = BTreeMap::new();
@@ -1218,6 +1408,9 @@ impl RipService {
         let mut cue_path = None;
 
         if !req.dry_run_no_publish && !any_cancelled {
+            if control.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
             std::fs::create_dir_all(&archive_album_dir)?;
             let is_resuming = req.resume_job_id.is_some();
             let archive_job_owned =
@@ -1255,6 +1448,9 @@ impl RipService {
 
             // Authoritative Manifest v1 (`album.rip.json`) published LAST (ADR-08 §3)!
             let mp = archive_album_dir.join("album.rip.json");
+            if control.is_cancelled() {
+                return Err(AppError::Cancelled);
+            }
             publish_manifest_snapshot(&manifest, &mp, req.fail_point)?;
             manifest_path = Some(mp);
 
@@ -1597,6 +1793,7 @@ fn encode_and_publish_mp3_from_spool(
     portable_root: &Path,
     staging_dir: &Path,
     allow_reconcile: bool,
+    control: &ExtractionControl,
 ) -> Result<(PathBuf, String, String, u64, u64), AppError> {
     let plan = plan_album_paths(naming, metadata, selected_tracks, "mp3")?;
     let rel_file = &plan
@@ -1609,17 +1806,26 @@ fn encode_and_publish_mp3_from_spool(
     let staged_mp3 = staging_dir.join(format!("staged-{:02}.mp3", track_num.get()));
     let mut enc: Box<dyn Encoder> =
         Box::new(Mp3Encoder::create(&staged_mp3, preset, tags.clone())?);
-    spool.stream_frames(4096, |chunk| enc.write_frames(chunk))?;
-    let staged = enc.finish()?;
-    let (sha, byte_len, decoded_frames) = verify_mp3_derivative(&staged.path, track_frames)?;
+    spool.stream_frames(4096, |chunk| {
+        if control.is_cancelled() {
+            return Err(AudioError::Cancelled);
+        }
+        enc.write_frames(chunk)
+    })?;
+    let staged = enc.finish_cancellable(&|| control.is_cancelled())?;
+    let (sha, byte_len, decoded_frames) =
+        rcr_audio::verify::verify_mp3_derivative_cancellable(&staged.path, track_frames, &|| {
+            control.is_cancelled()
+        })?;
 
     let dest = resolve_safe_destination(portable_root, &plan.album_rel_dir, rel_file)?;
-    publish_file_no_clobber(
+    publish_file_no_clobber_cancellable(
         &staged.path,
         &dest,
         &staged.file_sha256,
         allow_reconcile,
         FailPoint::None,
+        &|| control.is_cancelled(),
     )?;
     Ok((
         portable_root.join(&plan.album_rel_dir),

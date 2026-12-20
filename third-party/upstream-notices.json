@@ -1,0 +1,499 @@
+{
+  "schemaVersion": 1,
+  "description": "Supplemental upstream notices at the published crate VCS revision. These do not replace a licence review.",
+  "notices": [
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "packages": [
+        {
+          "name": "accesskit",
+          "version": "0.24.1"
+        }
+      ],
+      "upstreamPath": "AUTHORS",
+      "gitBlobSha": "432f1b7bb779a9082fd10a4ef1e4f29c44b512c3",
+      "url": "https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/AUTHORS",
+      "localPath": "third-party/upstream-notices/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/AUTHORS",
+      "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "packages": [
+        {
+          "name": "accesskit",
+          "version": "0.24.1"
+        }
+      ],
+      "upstreamPath": "LICENSE-APACHE",
+      "gitBlobSha": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "url": "https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE",
+      "localPath": "third-party/upstream-notices/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-APACHE",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "packages": [
+        {
+          "name": "accesskit",
+          "version": "0.24.1"
+        }
+      ],
+      "upstreamPath": "LICENSE-MIT",
+      "gitBlobSha": "31aa79387f27e730e33d871925e152e35e428031",
+      "url": "https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT",
+      "localPath": "third-party/upstream-notices/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE-MIT",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969",
+      "packages": [
+        {
+          "name": "accesskit",
+          "version": "0.24.1"
+        }
+      ],
+      "upstreamPath": "LICENSE.chromium",
+      "gitBlobSha": "a32e00ce6be3620adca152e53734f7de8fda38cf",
+      "url": "https://github.com/AccessKit/accesskit/blob/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium",
+      "localPath": "third-party/upstream-notices/a55d3e1a18bb9ef0e4bccc9083fb13c3e0ad8969/LICENSE.chromium",
+      "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "packages": [
+        {
+          "name": "accesskit_consumer",
+          "version": "0.38.0"
+        },
+        {
+          "name": "accesskit_macos",
+          "version": "0.26.3"
+        }
+      ],
+      "upstreamPath": "AUTHORS",
+      "gitBlobSha": "432f1b7bb779a9082fd10a4ef1e4f29c44b512c3",
+      "url": "https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/AUTHORS",
+      "localPath": "third-party/upstream-notices/c88605b96d04431f9c3c792464a0f2f253480e94/AUTHORS",
+      "sha256": "3bab8c36f6a85657504aaefb37c7ff34e29b8c917290f3d28a1f0920c992e502"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "packages": [
+        {
+          "name": "accesskit_consumer",
+          "version": "0.38.0"
+        },
+        {
+          "name": "accesskit_macos",
+          "version": "0.26.3"
+        }
+      ],
+      "upstreamPath": "LICENSE-APACHE",
+      "gitBlobSha": "1b5ec8b78e237b5c3b3d812a7c0a6589d0f7161d",
+      "url": "https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+      "localPath": "third-party/upstream-notices/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-APACHE",
+      "sha256": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "packages": [
+        {
+          "name": "accesskit_consumer",
+          "version": "0.38.0"
+        },
+        {
+          "name": "accesskit_macos",
+          "version": "0.26.3"
+        }
+      ],
+      "upstreamPath": "LICENSE-MIT",
+      "gitBlobSha": "31aa79387f27e730e33d871925e152e35e428031",
+      "url": "https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+      "localPath": "third-party/upstream-notices/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE-MIT",
+      "sha256": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3"
+    },
+    {
+      "repository": "https://github.com/AccessKit/accesskit",
+      "revision": "c88605b96d04431f9c3c792464a0f2f253480e94",
+      "packages": [
+        {
+          "name": "accesskit_consumer",
+          "version": "0.38.0"
+        },
+        {
+          "name": "accesskit_macos",
+          "version": "0.26.3"
+        }
+      ],
+      "upstreamPath": "LICENSE.chromium",
+      "gitBlobSha": "a32e00ce6be3620adca152e53734f7de8fda38cf",
+      "url": "https://github.com/AccessKit/accesskit/blob/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium",
+      "localPath": "third-party/upstream-notices/c88605b96d04431f9c3c792464a0f2f253480e94/LICENSE.chromium",
+      "sha256": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "b4167b582b2f75f9a1be75495c41b765344fd03c",
+      "packages": [
+        {
+          "name": "block2",
+          "version": "0.6.2"
+        }
+      ],
+      "upstreamPath": "LICENSE.md",
+      "gitBlobSha": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "url": "https://github.com/madsmtm/objc2/blob/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md",
+      "localPath": "third-party/upstream-notices/b4167b582b2f75f9a1be75495c41b765344fd03c/LICENSE.md",
+      "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "8852b424193ca41602281b3d7540d7c8ed51e49a",
+      "packages": [
+        {
+          "name": "dispatch2",
+          "version": "0.3.1"
+        }
+      ],
+      "upstreamPath": "LICENSE.md",
+      "gitBlobSha": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "url": "https://github.com/madsmtm/objc2/blob/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md",
+      "localPath": "third-party/upstream-notices/8852b424193ca41602281b3d7540d7c8ed51e49a/LICENSE.md",
+      "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+    },
+    {
+      "repository": "https://github.com/nical/lyon",
+      "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "packages": [
+        {
+          "name": "lyon_geom",
+          "version": "1.0.20"
+        }
+      ],
+      "upstreamPath": "LICENSE-APACHE",
+      "gitBlobSha": "47f4fd0e8982271e9b7662380fae36a1ac007cf1",
+      "url": "https://github.com/nical/lyon/blob/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE",
+      "localPath": "third-party/upstream-notices/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-APACHE",
+      "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+    },
+    {
+      "repository": "https://github.com/nical/lyon",
+      "revision": "db98d26a1a90076a7a894262dcb51117eef643c8",
+      "packages": [
+        {
+          "name": "lyon_geom",
+          "version": "1.0.20"
+        }
+      ],
+      "upstreamPath": "LICENSE-MIT",
+      "gitBlobSha": "e6d4b179949c58d7a4143d661ccdfecabcebcf54",
+      "url": "https://github.com/nical/lyon/blob/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT",
+      "localPath": "third-party/upstream-notices/db98d26a1a90076a7a894262dcb51117eef643c8/LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+    },
+    {
+      "repository": "https://github.com/nical/lyon",
+      "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "packages": [
+        {
+          "name": "lyon_path",
+          "version": "1.0.19"
+        }
+      ],
+      "upstreamPath": "LICENSE-APACHE",
+      "gitBlobSha": "47f4fd0e8982271e9b7662380fae36a1ac007cf1",
+      "url": "https://github.com/nical/lyon/blob/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE",
+      "localPath": "third-party/upstream-notices/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-APACHE",
+      "sha256": "216486f29671a4262efe32af6d84a75bef398127f8c5f369b5c8305983887a06"
+    },
+    {
+      "repository": "https://github.com/nical/lyon",
+      "revision": "56219c95c658d4f39de7b190d98e57d5773ba241",
+      "packages": [
+        {
+          "name": "lyon_path",
+          "version": "1.0.19"
+        }
+      ],
+      "upstreamPath": "LICENSE-MIT",
+      "gitBlobSha": "e6d4b179949c58d7a4143d661ccdfecabcebcf54",
+      "url": "https://github.com/nical/lyon/blob/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT",
+      "localPath": "third-party/upstream-notices/56219c95c658d4f39de7b190d98e57d5773ba241/LICENSE-MIT",
+      "sha256": "80f275e90d799911ed3830a7f242a2ef5a4ade2092fe0aa07bfb2d2cf2f2b95e"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "4fc083f1c6d6784577e38b0ee8dbd344481e2fd2",
+      "packages": [
+        {
+          "name": "objc-sys",
+          "version": "0.3.5"
+        }
+      ],
+      "upstreamPath": "LICENSE.txt",
+      "gitBlobSha": "e9ab3babc0d8602b83dccde8a462f8f3dc1e52ad",
+      "url": "https://github.com/madsmtm/objc2/blob/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt",
+      "localPath": "third-party/upstream-notices/4fc083f1c6d6784577e38b0ee8dbd344481e2fd2/LICENSE.txt",
+      "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "5237cbf081d04ef75a1f6a207b4018e7c1ae7438",
+      "packages": [
+        {
+          "name": "objc2",
+          "version": "0.5.3"
+        }
+      ],
+      "upstreamPath": "LICENSE.txt",
+      "gitBlobSha": "e9ab3babc0d8602b83dccde8a462f8f3dc1e52ad",
+      "url": "https://github.com/madsmtm/objc2/blob/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt",
+      "localPath": "third-party/upstream-notices/5237cbf081d04ef75a1f6a207b4018e7c1ae7438/LICENSE.txt",
+      "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "d7d2fa23ceaa5e6096c923b081040e5d81b3b9df",
+      "packages": [
+        {
+          "name": "objc2",
+          "version": "0.6.5"
+        }
+      ],
+      "upstreamPath": "LICENSE.md",
+      "gitBlobSha": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "url": "https://github.com/madsmtm/objc2/blob/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md",
+      "localPath": "third-party/upstream-notices/d7d2fa23ceaa5e6096c923b081040e5d81b3b9df/LICENSE.md",
+      "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "e282618be4c3a3b9542957e0c8540e9588472ce8",
+      "packages": [
+        {
+          "name": "objc2-app-kit",
+          "version": "0.2.2"
+        }
+      ],
+      "upstreamPath": "LICENSE.txt",
+      "gitBlobSha": "e9ab3babc0d8602b83dccde8a462f8f3dc1e52ad",
+      "url": "https://github.com/madsmtm/objc2/blob/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt",
+      "localPath": "third-party/upstream-notices/e282618be4c3a3b9542957e0c8540e9588472ce8/LICENSE.txt",
+      "sha256": "e353f37b12aefbb9f9b29490e837cfee05d9bda70804b3562839a3285c1df1e5"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "7b1abfd750a2cacaea71d6a56ecfb83cb7de560b",
+      "packages": [
+        {
+          "name": "objc2-app-kit",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-core-foundation",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-core-graphics",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-core-text",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-core-video",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-metal",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-quartz-core",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-security",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-uniform-type-identifiers",
+          "version": "0.3.2"
+        },
+        {
+          "name": "objc2-user-notifications",
+          "version": "0.3.2"
+        }
+      ],
+      "upstreamPath": "LICENSE.md",
+      "gitBlobSha": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "url": "https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+      "localPath": "third-party/upstream-notices/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md",
+      "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+    },
+    {
+      "repository": "https://github.com/madsmtm/objc2",
+      "revision": "8d214f5477365ffcbcbb7de058c86ed9a518efb7",
+      "packages": [
+        {
+          "name": "objc2-encode",
+          "version": "4.1.0"
+        }
+      ],
+      "upstreamPath": "LICENSE.md",
+      "gitBlobSha": "540ae4c81adb5f64a9f61e222b688880da24300e",
+      "url": "https://github.com/madsmtm/objc2/blob/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md",
+      "localPath": "third-party/upstream-notices/8d214f5477365ffcbcbb7de058c86ed9a518efb7/LICENSE.md",
+      "sha256": "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+    },
+    {
+      "repository": "https://github.com/servo/pathfinder",
+      "revision": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+      "packages": [
+        {
+          "name": "pathfinder_simd",
+          "version": "0.5.7"
+        }
+      ],
+      "upstreamPath": "LICENSE-APACHE",
+      "gitBlobSha": "16fe87b06e802f094b3fbb0894b137bca2b16ef1",
+      "url": "https://github.com/servo/pathfinder/blob/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-APACHE",
+      "localPath": "third-party/upstream-notices/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-APACHE",
+      "sha256": "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"
+    },
+    {
+      "repository": "https://github.com/servo/pathfinder",
+      "revision": "c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0",
+      "packages": [
+        {
+          "name": "pathfinder_simd",
+          "version": "0.5.7"
+        }
+      ],
+      "upstreamPath": "LICENSE-MIT",
+      "gitBlobSha": "25597d5838fa4cd7ff5c3c2bb1d1b4c3731eda7f",
+      "url": "https://github.com/servo/pathfinder/blob/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT",
+      "localPath": "third-party/upstream-notices/c1baff34ca00e0fa77d9f5ca015dbbdc0b5268c0/LICENSE-MIT",
+      "sha256": "0621878e61f0d0fda054bcbe02df75192c28bde1ecc8289cbd86aeba2dd72720"
+    },
+    {
+      "repository": "https://github.com/aclysma/profiling",
+      "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "packages": [
+        {
+          "name": "profiling",
+          "version": "1.0.18"
+        },
+        {
+          "name": "profiling-procmacros",
+          "version": "1.0.18"
+        }
+      ],
+      "upstreamPath": "LICENSE-APACHE",
+      "gitBlobSha": "139dce95d473c201a8561ef17536314d8b8cda65",
+      "url": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "localPath": "third-party/upstream-notices/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-APACHE",
+      "sha256": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551"
+    },
+    {
+      "repository": "https://github.com/aclysma/profiling",
+      "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "packages": [
+        {
+          "name": "profiling",
+          "version": "1.0.18"
+        },
+        {
+          "name": "profiling-procmacros",
+          "version": "1.0.18"
+        }
+      ],
+      "upstreamPath": "LICENSE-MIT",
+      "gitBlobSha": "6a84e059ad8b43e03c2b06bc2af4dc1d8442808d",
+      "url": "https://github.com/aclysma/profiling/blob/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+      "localPath": "third-party/upstream-notices/8271551172eb6fa4cba47369aedd93790c623df9/LICENSE-MIT",
+      "sha256": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+    },
+    {
+      "repository": "https://github.com/nical/rust_debug",
+      "revision": "93f414cd572b5c2781df93dbdc068ed13443d05a",
+      "packages": [
+        {
+          "name": "svg_fmt",
+          "version": "0.4.5"
+        }
+      ],
+      "upstreamPath": "LICENSE",
+      "gitBlobSha": "9ad7b40bcf7bb89a9866e5e2e8fdb370fb528e36",
+      "url": "https://github.com/nical/rust_debug/blob/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE",
+      "localPath": "third-party/upstream-notices/93f414cd572b5c2781df93dbdc068ed13443d05a/LICENSE",
+      "sha256": "7e98bed7f100747aaae7d82ab94fbe6b76fd6b84b09a3aaa413bff8196d0fbb1"
+    },
+    {
+      "repository": "https://github.com/pdeljanov/Symphonia",
+      "revision": "6d533f26150953a882a6a111ebd13f0abf7129d5",
+      "packages": [
+        {
+          "name": "symphonia",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-bundle-flac",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-bundle-mp3",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-codec-pcm",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-core",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-format-riff",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-metadata",
+          "version": "0.5.5"
+        },
+        {
+          "name": "symphonia-utils-xiph",
+          "version": "0.5.5"
+        }
+      ],
+      "upstreamPath": "LICENSE",
+      "gitBlobSha": "f4bbcd200ad42bbb2fe2faf67e87e8619fafc17a",
+      "url": "https://github.com/pdeljanov/Symphonia/blob/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+      "localPath": "third-party/upstream-notices/6d533f26150953a882a6a111ebd13f0abf7129d5/LICENSE",
+      "sha256": "c76f740d1521b9bed9ca7a04ad526c310493c62621b1341d623b431736533b30"
+    },
+    {
+      "repository": "https://github.com/DioxusLabs/taffy",
+      "revision": "d0ab9cf7344d702d2d24774d31e5237bde989c14",
+      "packages": [
+        {
+          "name": "taffy",
+          "version": "0.16.1"
+        }
+      ],
+      "upstreamPath": "LICENSE",
+      "gitBlobSha": "f6b3d8f95569d0dfca076b6b24901b2a4a89aca8",
+      "url": "https://github.com/DioxusLabs/taffy/blob/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE",
+      "localPath": "third-party/upstream-notices/d0ab9cf7344d702d2d24774d31e5237bde989c14/LICENSE",
+      "sha256": "f97daf1a0124413dccf399a4e6626b4b74acd05282f80b6d64ac82225650b77a"
+    }
+  ]
+}

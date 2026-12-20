@@ -1,4 +1,4 @@
-use crate::encoder::{AudioCodec, Encoder, StagedFile, TrackTags, hash_file_sha256};
+use crate::encoder::{AudioCodec, Encoder, StagedFile, TrackTags, hash_file_sha256_cancellable};
 use crate::spool::AudioError;
 use rcr_core::SAMPLE_RATE_HZ;
 use std::fs::{File, OpenOptions};
@@ -121,7 +121,13 @@ impl Encoder for FlacEncoder {
         Ok(())
     }
 
-    fn finish(mut self: Box<Self>) -> Result<StagedFile, AudioError> {
+    fn finish_cancellable(
+        mut self: Box<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedFile, AudioError> {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let rem = self.pending_l.len();
         if rem > 0 {
             self.flush_block(rem)?;
@@ -162,7 +168,7 @@ impl Encoder for FlacEncoder {
         file.sync_all()?;
         drop(file);
 
-        let (file_sha256, byte_length) = hash_file_sha256(&self.path)?;
+        let (file_sha256, byte_length) = hash_file_sha256_cancellable(&self.path, cancelled)?;
         Ok(StagedFile {
             path: self.path,
             codec: AudioCodec::Flac,

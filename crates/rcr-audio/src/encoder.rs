@@ -121,16 +121,32 @@ pub struct StagedFile {
 /// Core streaming encoder port (ADR-01).
 pub trait Encoder {
     fn write_frames(&mut self, frames: &[[i16; 2]]) -> Result<(), AudioError>;
-    fn finish(self: Box<Self>) -> Result<StagedFile, AudioError>;
+    fn finish(self: Box<Self>) -> Result<StagedFile, AudioError> {
+        self.finish_cancellable(&|| false)
+    }
+    fn finish_cancellable(
+        self: Box<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedFile, AudioError>;
 }
 
 /// Compute lowercase hex SHA-256 and byte length of a file on disk via streaming read.
 pub fn hash_file_sha256(path: &std::path::Path) -> Result<(String, u64), AudioError> {
+    hash_file_sha256_cancellable(path, &|| false)
+}
+
+pub fn hash_file_sha256_cancellable(
+    path: &std::path::Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(String, u64), AudioError> {
     use std::io::Read;
     let mut file = std::fs::File::open(path)?;
     let mut hasher = rcr_core::StreamingSha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let n = file.read(&mut buf)?;
         if n == 0 {
             break;

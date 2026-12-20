@@ -24,3 +24,4 @@ pub use probe::{
 pub use simulator::{
     FaultKind, FixtureConfig, GeneratorKind, GuardConfig, ScriptedFault, SimulatedDrive,
 };
+mod evidence_store;

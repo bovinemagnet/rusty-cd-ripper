@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Reproducible release verification & checksum generation script (PRD §7 Delivery, A12).
+# Run from the repository root. Optional argument: a new package output parent.
+# Python 3.11+ is required; override its command with RCR_PYTHON if necessary.
+RCR_PYTHON="${RCR_PYTHON:-python3}"
 echo "==> 1. Checking formatting"
 cargo fmt --all -- --check
 
@@ -20,14 +22,14 @@ cargo test --workspace --features rcr-app/accuraterip-online --locked
 echo "==> 6. Verifying single GPUI version in dependency tree"
 cargo tree -p rcr-desktop -i gpui
 
-echo "==> 7. Building release CLI and desktop binaries"
-cargo build --release --locked -p rcr-cli -p rcr-desktop
+echo "==> 7. Testing release package evidence and validation"
+"$RCR_PYTHON" -m unittest discover -s scripts/tests -v
 
-echo "==> 8. Generating SHA-256 package checksums"
-if command -v shasum >/dev/null 2>&1; then
-  shasum -a 256 target/release/rcr target/release/rcr-desktop
-elif command -v sha256sum >/dev/null 2>&1; then
-  sha256sum target/release/rcr target/release/rcr-desktop
-fi
+echo "==> 8. Building a native development package with dependency evidence"
+package_dir=$("$RCR_PYTHON" scripts/package-release.py --output "${1:-target/packages}")
 
-echo "==> All release verification checks passed."
+echo "==> 9. Verifying package checksums and running the packaged CLI smoke test"
+"$RCR_PYTHON" scripts/verify-package.py "$package_dir"/*.zip --smoke
+
+echo "==> Automated development-package checks passed: $package_dir"
+echo "==> Manual release gates still apply; see docs/RELEASE.md."

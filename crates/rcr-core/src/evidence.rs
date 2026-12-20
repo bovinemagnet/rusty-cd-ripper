@@ -135,7 +135,7 @@ pub trait SectorPolicy {
 
 /// Candidate byte buffer with separate independent vs unqualified vote tallies.
 /// Compares bytes directly; never trusts a hash alone (ADR-04 §4).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CandidateVotes {
     pub bytes: Vec<u8>,
     pub independent_clean_votes: u32,
@@ -144,7 +144,7 @@ pub struct CandidateVotes {
 }
 
 /// Accumulated evidence for a single physical sector LBA.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SectorEvidence {
     pub lba: Lba,
     pub attempts: u32,
