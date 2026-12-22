@@ -35,3 +35,95 @@ Per the PRD (§7 Stop Conditions and §2 Release Boundaries), **compilation alon
 - Missing leading/trailing samples due to drive offset without guard overread **never** receive silent zero-padding (`check_track_edges` blocks the track as `Unresolved`).
 - Corrupted, swapped-channel, truncated, or wrong-sample-rate files **never** pass lossless validation (`verify_lossless_against_source`).
 - Physical system drives discovered without calibration start **unqualified** and visibly downgrade confidence.
+
+## Interruption and Accessibility — 23 December 2026
+
+Removing the disc during burst, pass A, pass B, recovery or cache eviction now stops
+reads immediately and records the track as interrupted, exactly as a disconnect does.
+Completed tracks are kept (FR-01, ADR-04 §5). Previously an empty tray was treated as a
+run of bad sectors: nothing was published, but every remaining sector was retried.
+Win32 errors 55 and 1167 now report a disconnected drive. This is tested with the
+simulator and synthetic error codes only; no drive has been unplugged on Windows.
+
+The desktop exposes names for its controls, and names, results and states for track rows,
+review totals and the status line, through GPUI's accessibility tree on every platform.
+An automated test reads that tree on each screen. Remaining accessibility gaps:
+
+- No screen reader (VoiceOver, Narrator or Orca) has been tried with the application.
+- Buttons are not individual keyboard focus stops. Shortcuts cover lookup, selection,
+  title and artist editing, mode, formats, extraction, cancellation and navigation.
+- Some explanatory text, listening advice and diagnostics are visible but not exposed.
+
+Two behaviours differ from the architecture. Command deadlines are enforced by the
+operating system interface on Linux only. A failed track keeps a diagnostic JSON
+snapshot under the configured quota, not its PCM spool, so a retry reads it again.
+
+## Implementation Hardening Qualification — 19 December 2026
+
+On the macOS host above, explicit release-mode synthetic resource tests passed:
+
+| Test | Peak process RSS | Test execution time | Scope |
+|---|---:|---:|---|
+| 80-minute track, all 360,000 sectors disagree between passes | 25 MiB | 4.76 s | Exercises spill storage at maximum disputed coverage; cancels before recovery, without publishing |
+| 80-minute Secure FLAC archive plus offline reverification | 18 MiB | 23.39 s | Reads 846,720,000 canonical PCM bytes per pass; encodes, independently decodes, publishes, and rechecks the archive |
+
+These measurements include the simulator and worker in one process, exclude compilation, and are below the 256 MiB incremental worker target. They do not establish physical-drive timing or qualification. Reproduce with:
+
+```sh
+cargo test -p rcr-drive --release --locked --test resource_budget -- --ignored --nocapture
+cargo test -p rcr-app --release --locked --test resource_budget -- --ignored --nocapture
+```
+
+Regression tests now cover cache eviction failure during recovery (always unconfirmed), changed resume settings/correction, missing disc anchors, WAL-aware journal migration, cancellation during encoding/validation/publication, refusal of non-atomic publication, empty selections, metadata refresh/restart, and shared MusicBrainz throttling. Cancellation is checked between software chunks; a pending OS device command or filesystem sync still runs until the OS returns.
+
+## Scanner and Archive Transfer Acceptance — 19 December 2026
+
+The real MyMediaScanner scanner at PRD-pinned commit
+`10991ed209b0abf40804d31b7effdb494b87a44d` passed a synthetic two-disc compilation
+import and rescan with and without per-file CUE. This ran its actual scanner,
+FLAC reader and CUE planner against an in-memory repository, using Dart 3.14.0
+and the locally resolved parser packages reported by the harness. It verified
+four distinct playable paths, physical numbering, disc numbers, Unicode titles,
+album/per-track artist tags and six-second FLAC durations. The CUE writer now
+includes `REM DISCNUMBER` and `REM TOTALDISCS`, preventing disc-two tracks from
+being assigned to disc one. See `scripts/check-scanner-interop.py` and
+[scope limits](RELEASE.md#real-mymediascanner-acceptance).
+
+Local macOS archive-export regression tests cover full and partial FLAC archives,
+WAV, original-manifest preservation, independent decoded PCM checks, cancellation
+during copy/validation/commit, modified copies, corrupt/missing/retagged sources,
+symlinks, invalid manifests, CUE references, and destination collisions including
+a directory created immediately before commit. These tests exercise the native
+exclusive-directory-rename path without hard links. Windows/Linux native rename,
+removable filesystems, SMB/NFS shares, and forced-power-loss durability remain
+unqualified; local tests do not establish their guarantees.
+
+Desktop acceptance also exercises the rendered History export button, native
+destination-dialog cancellation, background export completion, existing-folder
+refusal, Cancel Export and Escape. Controller tests verify that exports work
+without an active drive, preserve history/extraction evidence, clean staging
+after cancellation, use a fresh cancellation control on retry, and request
+cancellation when the window controller is dropped. These are GPUI headless
+tests; they do not replace native clean-machine GUI/install qualification.
+
+## Single-image Hardening — 20 December 2026
+
+The pinned real scanner also passed two-disc single-image FLAC/CUE import and
+rescan. Both physical tracks reference the same FLAC with separate 0–6 second
+and 6 seconds–EOF spans; disc-two numbering, Unicode titles and CUE performers
+are preserved. Image generation now checks source container/PCM hashes and
+TOC coverage before assembly, checks per-track PCM during assembly, and publishes
+the verified image/CUE/coverage directory exclusively. Regression cases cover
+swapped valid FLACs, altered tags, corrupt/missing files, forged completeness,
+incorrect ordering/boundaries/frame counts, symlinks and existing destinations.
+
+Single-image cancellation is tested during source validation, encoding, FLAC
+finalization, output verification and immediately before commit. Each case
+removes private staging, leaves the source manifest intact, and permits retry.
+A real CLI child process receives SIGINT during validation of a synthetic
+three-minute WAV archive and exits `6` without a published destination. GPUI
+headless tests exercise Cancel Image, Escape after navigating to History, actual
+Review-button completion/error handling, job exclusion, retry and controller-drop
+cancellation. The shared archive/image background runner remains bounded to one
+pending progress update. Windows console handling is implemented but has not
+been tested on a native Windows console.

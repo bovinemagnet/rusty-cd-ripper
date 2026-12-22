@@ -1,7 +1,6 @@
 use crate::encoder::hash_file_sha256;
 use crate::spool::AudioError;
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -140,17 +139,6 @@ pub fn transcode_lossless_derivative(
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(AudioError::Io(e));
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-            let mut src = std::fs::File::open(&tmp_path)?;
-            let mut out = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(dest_path)?;
-            std::io::copy(&mut src, &mut out)?;
-            out.flush()?;
-            out.sync_all()?;
-            let _ = std::fs::remove_file(&tmp_path);
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmp_path);

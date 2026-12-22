@@ -9,8 +9,14 @@ fn main() {
     application().run(|cx: &mut App| {
         cx.activate(true);
         let bounds = Bounds::centered(None, size(px(1280.0), px(780.0)), cx);
-        let archive_root = std::env::current_dir()
-            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+        // Desktop launchers do not provide a useful writable working directory.
+        // Saved output settings still take precedence in the controller.
+        let archive_root = std::env::var_os("HOME")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(std::path::PathBuf::from)
+            .map(|home| home.join("Music/Rusty CD Ripper"))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("Archive");
         let journal_path = default_journal_path();
         let cache_path = default_cache_path();

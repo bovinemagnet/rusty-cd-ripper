@@ -1,4 +1,6 @@
-use crate::encoder::{AudioCodec, Encoder, Mp3Preset, StagedFile, TrackTags, hash_file_sha256};
+use crate::encoder::{
+    AudioCodec, Encoder, Mp3Preset, StagedFile, TrackTags, hash_file_sha256_cancellable,
+};
 use crate::spool::AudioError;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
@@ -16,6 +18,16 @@ pub struct Mp3Encoder {
     child: Child,
     stdin: Option<ChildStdin>,
     total_frames: u64,
+}
+
+impl Drop for Mp3Encoder {
+    fn drop(&mut self) {
+        // Encoding errors and cancellation must not leave a LAME child running or unreaped.
+        self.stdin.take();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_file(&self.raw_mp3_path);
+    }
 }
 
 impl Mp3Encoder {
@@ -105,15 +117,28 @@ impl Encoder for Mp3Encoder {
         Ok(())
     }
 
-    fn finish(mut self: Box<Self>) -> Result<StagedFile, AudioError> {
+    fn finish_cancellable(
+        mut self: Box<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedFile, AudioError> {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         // Close stdin so LAME flushes and terminates cleanly.
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.flush();
         }
-        let status = self
-            .child
-            .wait()
-            .map_err(|e| AudioError::Mp3(format!("failed waiting for lame: {e}")))?;
+        let status = loop {
+            if cancelled() {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                return Err(AudioError::Cancelled);
+            }
+            if let Some(status) = self.child.try_wait()? {
+                break status;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
         if !status.success() {
             let _ = std::fs::remove_file(&self.raw_mp3_path);
             return Err(AudioError::Mp3(format!(
@@ -132,6 +157,9 @@ impl Encoder for Mp3Encoder {
         let mut raw_mp3 = File::open(&self.raw_mp3_path)?;
         let mut copy_buf = [0u8; 64 * 1024];
         loop {
+            if cancelled() {
+                return Err(AudioError::Cancelled);
+            }
             let n = raw_mp3.read(&mut copy_buf)?;
             if n == 0 {
                 break;
@@ -142,9 +170,9 @@ impl Encoder for Mp3Encoder {
         drop(raw_mp3);
         let _ = std::fs::remove_file(&self.raw_mp3_path);
 
-        let (file_sha256, byte_length) = hash_file_sha256(&self.path)?;
+        let (file_sha256, byte_length) = hash_file_sha256_cancellable(&self.path, cancelled)?;
         Ok(StagedFile {
-            path: self.path,
+            path: self.path.clone(),
             codec: AudioCodec::Mp3(self.preset),
             byte_length,
             file_sha256,

@@ -1,4 +1,4 @@
-use crate::encoder::{TrackTags, hash_file_sha256};
+use crate::encoder::{TrackTags, hash_file_sha256, hash_file_sha256_cancellable};
 use crate::spool::AudioError;
 use rcr_core::{CHANNELS, FileRecheckStatus, SAMPLE_RATE_HZ, StreamingSha256};
 use std::fs::File;
@@ -25,7 +25,14 @@ pub struct DecodedVerification {
 /// integer 16-bit stereo LE PCM via `symphonia`, and verify sample rate, channels, frame count,
 /// and complete PCM SHA-256 against the accepted source (FR-08, ADR-07).
 pub fn decode_and_hash_lossless(path: &Path) -> Result<DecodedVerification, AudioError> {
-    let (file_sha256, byte_length) = hash_file_sha256(path)?;
+    decode_and_hash_lossless_cancellable(path, &|| false)
+}
+
+fn decode_and_hash_lossless_cancellable(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DecodedVerification, AudioError> {
+    let (file_sha256, byte_length) = hash_file_sha256_cancellable(path, cancelled)?;
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
 
@@ -66,6 +73,9 @@ pub fn decode_and_hash_lossless(path: &Path) -> Result<DecodedVerification, Audi
     let mut decoded_frames: u64 = 0;
 
     loop {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -149,7 +159,18 @@ pub fn verify_lossless_against_source(
     expected_pcm_sha256: &str,
     expected_frames: u64,
 ) -> Result<DecodedVerification, AudioError> {
-    let dec = decode_and_hash_lossless(path)?;
+    verify_lossless_against_source_cancellable(path, expected_pcm_sha256, expected_frames, &|| {
+        false
+    })
+}
+
+pub fn verify_lossless_against_source_cancellable(
+    path: &Path,
+    expected_pcm_sha256: &str,
+    expected_frames: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<DecodedVerification, AudioError> {
+    let dec = decode_and_hash_lossless_cancellable(path, cancelled)?;
     if dec.sample_rate != SAMPLE_RATE_HZ {
         return Err(AudioError::FormatMismatch(format!(
             "expected sample rate {SAMPLE_RATE_HZ} Hz, got {} Hz",
@@ -183,7 +204,15 @@ pub fn verify_mp3_derivative(
     path: &Path,
     expected_source_frames: u64,
 ) -> Result<(String, u64, u64), AudioError> {
-    let (file_sha256, byte_length) = hash_file_sha256(path)?;
+    verify_mp3_derivative_cancellable(path, expected_source_frames, &|| false)
+}
+
+pub fn verify_mp3_derivative_cancellable(
+    path: &Path,
+    expected_source_frames: u64,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(String, u64, u64), AudioError> {
+    let (file_sha256, byte_length) = hash_file_sha256_cancellable(path, cancelled)?;
     // Verify ID3v2.4 tag block header + frame structure (ADR-07 / FR-09)
     {
         use std::io::Read;
@@ -281,6 +310,9 @@ pub fn verify_mp3_derivative(
 
     let mut decoded_frames: u64 = 0;
     loop {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
@@ -487,10 +519,24 @@ pub fn recheck_lossless_artifact(
 
 /// Decode a verified lossless file (FLAC or WAV) and stream its integer stereo frames to a callback
 /// (used for generating portable MP3 copies without re-reading the optical disc, FR-09!).
-pub fn stream_decode_lossless_frames<F>(path: &Path, mut cb: F) -> Result<u64, AudioError>
+pub fn stream_decode_lossless_frames<F>(path: &Path, cb: F) -> Result<u64, AudioError>
 where
     F: FnMut(&[[i16; 2]]) -> Result<(), AudioError>,
 {
+    stream_decode_lossless_frames_cancellable(path, &|| false, cb)
+}
+
+pub fn stream_decode_lossless_frames_cancellable<F>(
+    path: &Path,
+    cancelled: &dyn Fn() -> bool,
+    mut cb: F,
+) -> Result<u64, AudioError>
+where
+    F: FnMut(&[[i16; 2]]) -> Result<(), AudioError>,
+{
+    if cancelled() {
+        return Err(AudioError::Cancelled);
+    }
     let file = File::open(path)?;
     let mss = MediaSourceStream::new(Box::new(file), Default::default());
     let mut hint = Hint::new();
@@ -527,6 +573,9 @@ where
     let mut frame_buf = Vec::new();
 
     loop {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let packet = match format.next_packet() {
             Ok(p) => p,
             Err(SymphoniaError::IoError(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {

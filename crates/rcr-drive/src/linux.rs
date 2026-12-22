@@ -330,8 +330,8 @@ pub mod sg_io {
             if declared <= 4 {
                 return None;
             }
-            let parsed = rcr_core::parse_cdtext_packs(&buf[4..declared]);
-            if parsed.is_empty() {
+            let parsed = rcr_core::parse_cdtext_bytes(&buf[..declared], true);
+            if parsed.valid_packs == 0 {
                 None
             } else {
                 Some(parsed)

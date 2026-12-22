@@ -1,3 +1,5 @@
+use crate::archive_export::{ArchiveExportJob, ArchiveExportState};
+use crate::single_image::{SingleImageJob, SingleImageState};
 use rcr_app::{
     AppError, JobRecord, Journal, RipOutcome, RipRequest, RipService, export_sanitized_diagnostics,
 };
@@ -206,8 +208,19 @@ pub struct DesktopController {
     pub last_replaygain_summary: Option<String>,
     pub last_single_image_path: Option<PathBuf>,
     pub history: Vec<JobRecord>,
+    pub archive_export: Option<ArchiveExportState>,
+    export_control: ExtractionControl,
+    pub single_image: Option<SingleImageState>,
+    image_control: ExtractionControl,
 
     service: RipService,
+}
+
+impl Drop for DesktopController {
+    fn drop(&mut self) {
+        self.export_control.cancel.store(true, Ordering::SeqCst);
+        self.image_control.cancel.store(true, Ordering::SeqCst);
+    }
 }
 
 impl DesktopController {
@@ -268,6 +281,10 @@ impl DesktopController {
             last_replaygain_summary: None,
             last_single_image_path: None,
             history,
+            archive_export: None,
+            export_control: ExtractionControl::default(),
+            single_image: None,
+            image_control: ExtractionControl::default(),
             service,
         }
     }
@@ -425,7 +442,25 @@ impl DesktopController {
         }
         let mb_id = musicbrainz_disc_id(&snap.layout)?;
         let nums: Vec<TrackNumber> = snap.layout.audio_tracks.iter().map(|t| t.number).collect();
-        let meta = AlbumMetadata::fallback(&mb_id, &nums);
+        let same_disc = self
+            .active_snapshot
+            .as_ref()
+            .is_some_and(|old| old.layout.toc_fingerprint == snap.layout.toc_fingerprint);
+        self.persist_metadata();
+        let fallback = AlbumMetadata::fallback(&mb_id, &nums);
+        let (meta, baseline) = if same_disc {
+            (
+                self.metadata.clone().unwrap_or_else(|| fallback.clone()),
+                self.baseline_metadata
+                    .clone()
+                    .unwrap_or_else(|| fallback.clone()),
+            )
+        } else {
+            self.service
+                .journal()
+                .load_disc_metadata(&snap.layout.toc_fingerprint)?
+                .unwrap_or_else(|| (fallback.clone(), fallback))
+        };
 
         self.active_drive_id = drive_id;
         self.active_profile = Some(profile.clone());
@@ -454,10 +489,13 @@ impl DesktopController {
             })
             .collect();
         self.active_snapshot = Some(snap);
-        self.baseline_metadata = Some(meta.clone());
+        self.baseline_metadata = Some(baseline);
         self.metadata = Some(meta);
-        self.undo_stack.clear();
-        self.release_candidates.clear();
+        if !same_disc {
+            self.undo_stack.clear();
+            self.release_candidates.clear();
+            self.resume_job_id = None;
+        }
         self.pending_discard_confirmation = false;
         self.status_banner = if profile.qualified_for_secure() {
             format!(
@@ -471,6 +509,191 @@ impl DesktopController {
             )
         };
         Ok(())
+    }
+
+    pub fn persist_metadata(&mut self) {
+        if let (Some(snapshot), Some(metadata), Some(baseline)) = (
+            &self.active_snapshot,
+            &self.metadata,
+            &self.baseline_metadata,
+        ) && let Err(error) = self.service.journal().save_disc_metadata(
+            &snapshot.layout.toc_fingerprint,
+            metadata,
+            baseline,
+        ) {
+            self.status_banner = format!("Could not save metadata edits: {error}");
+        }
+    }
+
+    pub fn can_rip(&self) -> bool {
+        !self.is_ripping && !self.is_exporting() && self.track_rows.iter().any(|row| row.selected)
+    }
+
+    pub fn is_exporting(&self) -> bool {
+        self.archive_export
+            .as_ref()
+            .is_some_and(ArchiveExportState::is_busy)
+            || self.is_building_image()
+    }
+
+    pub fn is_building_image(&self) -> bool {
+        self.single_image
+            .as_ref()
+            .is_some_and(SingleImageState::is_running)
+    }
+
+    pub fn begin_single_image(
+        &mut self,
+        manifest_path: PathBuf,
+        destination: PathBuf,
+    ) -> Option<SingleImageJob> {
+        if self.is_ripping || self.is_exporting() {
+            return None;
+        }
+        self.image_control = ExtractionControl::default();
+        let job = SingleImageJob {
+            manifest_path,
+            destination: destination.clone(),
+            control: self.image_control.clone(),
+        };
+        let state = SingleImageState::Running {
+            destination,
+            phase: rcr_audio::SingleImagePhase::CheckingSources,
+            current_file: None,
+            cancel_requested: false,
+        };
+        self.status_banner = state.description();
+        self.single_image = Some(state);
+        Some(job)
+    }
+
+    pub fn apply_image_progress(&mut self, phase: rcr_audio::SingleImagePhase, path: &Path) {
+        if let Some(state @ SingleImageState::Running { .. }) = &mut self.single_image {
+            if let SingleImageState::Running {
+                phase: current,
+                current_file,
+                ..
+            } = state
+            {
+                *current = phase;
+                *current_file = path.file_name().map(|s| s.to_string_lossy().into_owned());
+            }
+            self.status_banner = state.description();
+        }
+    }
+
+    pub fn cancel_single_image(&mut self) {
+        if let Some(SingleImageState::Running {
+            cancel_requested, ..
+        }) = &mut self.single_image
+        {
+            *cancel_requested = true;
+            self.image_control.cancel.store(true, Ordering::SeqCst);
+            self.status_banner =
+                "Cancelling image export; waiting for the current file operation".into();
+        }
+    }
+
+    pub fn finish_single_image(
+        &mut self,
+        result: Result<rcr_audio::SingleImageBuildResult, rcr_audio::AudioError>,
+    ) {
+        let state = match result {
+            Ok(result) => {
+                self.last_single_image_path = Some(result.image_flac_path.clone());
+                SingleImageState::Completed(result)
+            }
+            Err(rcr_audio::AudioError::Cancelled) => SingleImageState::Cancelled,
+            Err(error) => SingleImageState::Failed(error.to_string()),
+        };
+        self.status_banner = state.description();
+        self.single_image = Some(state);
+    }
+
+    pub fn prepare_archive_export(&mut self, manifest_path: PathBuf) -> bool {
+        if self.is_ripping || self.is_exporting() {
+            return false;
+        }
+        self.archive_export = Some(ArchiveExportState::ChoosingDestination { manifest_path });
+        self.status_banner =
+            "Choose a new destination folder; existing folders cannot be replaced".into();
+        true
+    }
+
+    pub fn cancel_export_selection(&mut self) {
+        if matches!(
+            self.archive_export,
+            Some(ArchiveExportState::ChoosingDestination { .. })
+        ) {
+            self.archive_export = Some(ArchiveExportState::Cancelled);
+            self.status_banner = "Archive export cancelled".into();
+        }
+    }
+
+    pub fn begin_archive_export(&mut self, destination: PathBuf) -> Option<ArchiveExportJob> {
+        let Some(ArchiveExportState::ChoosingDestination { manifest_path }) = &self.archive_export
+        else {
+            return None;
+        };
+        if self.is_ripping {
+            return None;
+        }
+        // Never reuse a cancelled flag or the optical extraction control.
+        self.export_control = ExtractionControl::default();
+        let job = ArchiveExportJob {
+            manifest_path: manifest_path.clone(),
+            destination: destination.clone(),
+            control: self.export_control.clone(),
+        };
+        self.archive_export = Some(ArchiveExportState::Running {
+            destination,
+            phase: None,
+            current_file: None,
+            cancel_requested: false,
+        });
+        self.status_banner = "Exporting saved files offline".into();
+        Some(job)
+    }
+
+    pub fn apply_export_progress(&mut self, phase: rcr_app::ExportPhase, path: &Path) {
+        if let Some(ArchiveExportState::Running {
+            phase: current_phase,
+            current_file,
+            ..
+        }) = &mut self.archive_export
+        {
+            *current_phase = Some(phase);
+            *current_file = path.file_name().map(|s| s.to_string_lossy().into_owned());
+        }
+    }
+
+    pub fn cancel_archive_export(&mut self) {
+        if let Some(ArchiveExportState::Running {
+            cancel_requested, ..
+        }) = &mut self.archive_export
+        {
+            *cancel_requested = true;
+            self.export_control.cancel.store(true, Ordering::SeqCst);
+            self.status_banner =
+                "Cancelling archive export; waiting for the current file operation".into();
+        }
+    }
+
+    pub fn finish_archive_export(
+        &mut self,
+        result: Result<rcr_app::ExportOutcome, rcr_app::ExportError>,
+    ) {
+        let state = match result {
+            Ok(outcome) => ArchiveExportState::Completed(outcome),
+            Err(rcr_app::ExportError::Cancelled) => ArchiveExportState::Cancelled,
+            Err(error) => ArchiveExportState::Failed(error.to_string()),
+        };
+        self.status_banner = state.description();
+        self.archive_export = Some(state);
+    }
+
+    pub fn refresh_history(&mut self) {
+        self.history = self.service.journal().list_jobs().unwrap_or_default();
     }
 
     pub fn apply_probe_report(&mut self, report: rcr_drive::DriveProbeReport) {
@@ -533,6 +756,7 @@ impl DesktopController {
             "Applied CD-Text metadata ({} pack(s), locked manual edits preserved)",
             cdtext.valid_packs
         );
+        self.persist_metadata();
     }
 
     pub fn read_cdtext_from_active_drive(&mut self) {
@@ -842,6 +1066,14 @@ impl DesktopController {
     }
 
     pub fn request_cancel(&mut self) {
+        if self.is_building_image() {
+            self.cancel_single_image();
+            return;
+        }
+        if self.is_exporting() {
+            self.cancel_archive_export();
+            return;
+        }
         self.control.cancel.store(true, Ordering::SeqCst);
         self.status_banner = "Cancellation requested — waiting for active device command".into();
     }
@@ -885,9 +1117,34 @@ impl DesktopController {
 
     /// Arm resuming a prior session from the History screen (FR-16).
     pub fn prepare_resume_history_job(&mut self, job_id: &str) {
+        let req = match self.service.resume_request(job_id) {
+            Ok(req) => req,
+            Err(err) => {
+                self.status_banner = format!("Cannot resume: {err}");
+                return;
+            }
+        };
+        self.archive_root = req.archive_root;
+        self.portable_root = req.portable_root;
+        self.mode = req.mode;
+        self.targets = req.targets;
+        self.metadata = req.metadata;
+        self.naming = req.naming;
+        self.write_cover_sidecar = req.write_cover_sidecar;
         self.resume_job_id = Some(job_id.to_string());
         for row in &mut self.track_rows {
-            row.selected = true;
+            row.selected = req
+                .selected_tracks
+                .as_ref()
+                .is_some_and(|tracks| tracks.contains(&row.number));
+            if let Some(track) = self
+                .metadata
+                .as_ref()
+                .and_then(|meta| meta.tracks.iter().find(|track| track.number == row.number))
+            {
+                row.title = track.title.value.clone();
+                row.artist = track.artist.value.clone();
+            }
         }
         self.screen = AppScreen::Workspace;
         self.status_banner = format!(
@@ -905,6 +1162,21 @@ impl DesktopController {
 
     /// Build a `RipRequest` snapshot suitable for running on a background worker thread (ADR-01).
     pub fn build_rip_request(&self, dry_run_no_publish: bool) -> RipRequest {
+        if let Some(id) = &self.resume_job_id
+            && let Ok(mut req) = self.service.resume_request(id)
+        {
+            // Keep the original selection so completed tracks remain in the manifest. Other
+            // UI changes must reach the service's identity check, never be silently ignored.
+            req.archive_root = self.archive_root.clone();
+            req.portable_root = self.portable_root.clone();
+            req.mode = self.mode;
+            req.targets = self.targets.clone();
+            req.metadata = self.metadata.clone();
+            req.naming = self.naming.clone();
+            req.write_cover_sidecar = self.write_cover_sidecar;
+            req.offline = self.offline_mode;
+            return req;
+        }
         let selected: Vec<TrackNumber> = self
             .track_rows
             .iter()
@@ -1007,6 +1279,7 @@ impl DesktopController {
                 "Marked as single-artist album".into()
             };
         }
+        self.persist_metadata();
     }
 
     /// Persist a manual offset declaration for the active drive profile (FR-03, ADR-03).
@@ -1410,6 +1683,7 @@ impl DesktopController {
                 }
             }
         }
+        self.persist_metadata();
         true
     }
 
@@ -1429,6 +1703,7 @@ impl DesktopController {
             meta.cover_art = Some(cover);
             self.status_banner = "Cover art validated and attached".into();
         }
+        self.persist_metadata();
         Ok(())
     }
 
@@ -1438,6 +1713,7 @@ impl DesktopController {
             meta.cover_art = None;
             self.status_banner = "Cover art removed".into();
         }
+        self.persist_metadata();
     }
 
     pub fn select_release_candidate(&mut self, index: usize) -> bool {
@@ -1505,6 +1781,7 @@ impl DesktopController {
             self.undo_stack.push(meta.clone());
             meta.album.set_manual(new_title);
         }
+        self.persist_metadata();
     }
 
     pub fn edit_track_title(&mut self, track_number: TrackNumber, new_title: impl Into<String>) {
@@ -1522,6 +1799,7 @@ impl DesktopController {
         {
             row.title = title_str;
         }
+        self.persist_metadata();
     }
 
     pub fn undo_metadata_edit(&mut self) -> bool {
@@ -1533,6 +1811,7 @@ impl DesktopController {
                 }
             }
             self.metadata = Some(prev);
+            self.persist_metadata();
             true
         } else {
             false
@@ -1551,6 +1830,7 @@ impl DesktopController {
                 }
             }
         }
+        self.persist_metadata();
     }
 
     /// Guard discarding unsaved manual edits with explicit confirmation and ACTUALLY restore baseline metadata (PRD §3).
@@ -1575,6 +1855,7 @@ impl DesktopController {
             }
             self.status_banner = "Manual metadata edits discarded and restored to baseline".into();
         }
+        self.persist_metadata();
         true
     }
 
@@ -1622,23 +1903,12 @@ impl DesktopController {
         drive: &mut dyn Drive,
         dry_run_no_publish: bool,
     ) -> Result<&RipOutcome, AppError> {
-        let selected: Vec<TrackNumber> = self
-            .track_rows
-            .iter()
-            .filter(|r| r.selected)
-            .map(|r| r.number)
-            .collect();
-
-        let mut req = RipRequest::default_secure_flac(self.archive_root.clone());
-        req.mode = self.mode;
-        req.targets = self.targets.clone();
-        req.portable_root = self.portable_root.clone();
-        req.selected_tracks = Some(selected);
-        req.metadata = self.metadata.clone();
-        req.naming = self.naming.clone();
-        req.offline = self.offline_mode;
-        req.write_cover_sidecar = self.write_cover_sidecar;
-        req.dry_run_no_publish = dry_run_no_publish;
+        if self.is_exporting() {
+            return Err(AppError::InvalidSelection(
+                "wait for archive export to finish".into(),
+            ));
+        }
+        let req = self.build_rip_request(dry_run_no_publish);
 
         self.is_ripping = true;
         self.active_phase_label = "Extracting".into();

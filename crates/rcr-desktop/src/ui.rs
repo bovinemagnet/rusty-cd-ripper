@@ -1,7 +1,8 @@
+use crate::archive_export::ArchiveExportState;
 use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMode};
 use gpui::{
-    Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Window, div, img,
-    prelude::*, px, rgb,
+    Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Role, SharedString, Window,
+    div, img, prelude::*, px, rgb,
 };
 use rcr_app::{Journal, RipService};
 use rcr_core::{Drive, ExtractionMode, JobEvent};
@@ -12,6 +13,16 @@ use rcr_providers::{
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
+
+/// Button text that is also its accessible name, so the two cannot drift apart (PRD §7).
+trait ButtonText: StatefulInteractiveElement + ParentElement + Sized {
+    fn button_text(self, text: impl Into<SharedString>) -> Self {
+        let text = text.into();
+        self.role(Role::Button).aria_label(text.clone()).child(text)
+    }
+}
+
+impl<E: StatefulInteractiveElement + ParentElement> ButtonText for E {}
 
 /// Main GPUI desktop view for Rusty CD Ripper (PRD §3, ADR-01).
 /// Performs all optical I/O and encoding on a background executor so the GPUI thread never blocks.
@@ -118,7 +129,7 @@ impl RustyCdRipperView {
                 cx.notify();
             }
             "escape" => {
-                if self.controller.is_ripping {
+                if self.controller.is_ripping || self.controller.is_exporting() {
                     self.controller.request_cancel();
                     cx.notify();
                 }
@@ -472,6 +483,7 @@ impl RustyCdRipperView {
                             );
                             meta.cover_art = Some(cover);
                         }
+                        view.controller.persist_metadata();
                     }
                     Err(e) => {
                         // FR-12: Missing or invalid artwork leaves audio and metadata completely unaffected.
@@ -522,7 +534,11 @@ impl RustyCdRipperView {
     }
 
     fn start_background_rip(&mut self, cx: &mut Context<Self>) {
-        if self.controller.is_ripping {
+        if !self.controller.can_rip() {
+            if !self.controller.is_ripping && !self.controller.is_exporting() {
+                self.controller.status_banner = "Select at least one track to rip".into();
+                cx.notify();
+            }
             return;
         }
         let Ok(mut drive) = self.controller.open_active_drive() else {
@@ -605,7 +621,14 @@ impl RustyCdRipperView {
                         Err(e) => {
                             view.controller.is_ripping = false;
                             view.controller.is_paused = false;
-                            view.controller.active_phase_label = "Failed".into();
+                            view.controller.active_phase_label =
+                                if matches!(e, rcr_app::AppError::Cancelled) {
+                                    "Cancelled"
+                                } else {
+                                    "Failed"
+                                }
+                                .into();
+                            view.controller.refresh_history();
                             view.controller.status_banner = format!("Extraction failed: {e}");
                         }
                     }
@@ -829,11 +852,132 @@ impl RustyCdRipperView {
         .detach();
     }
 
+    /// Ask for a new directory without creating it; the shared exporter owns all
+    /// validation and publication.
+    fn choose_archive_export_destination(
+        &mut self,
+        manifest_path: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if !self
+            .controller
+            .prepare_archive_export(manifest_path.clone())
+        {
+            return;
+        }
+        let album = manifest_path.parent().unwrap_or(std::path::Path::new("."));
+        let parent = album.parent().unwrap_or(album);
+        let name = format!(
+            "{} - verified copy",
+            album.file_name().unwrap_or_default().to_string_lossy()
+        );
+        let picker = cx.prompt_for_new_path(parent, Some(&name));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let selection = picker.await;
+            let _ =
+                this.update(cx, |view, cx| {
+                    match selection {
+                        Ok(Ok(Some(destination))) => {
+                            view.start_background_archive_export(destination, cx)
+                        }
+                        Ok(Ok(None)) => view.controller.cancel_export_selection(),
+                        Ok(Err(error)) => view.controller.finish_archive_export(Err(
+                            rcr_app::ExportError::Invalid(format!("destination picker: {error}")),
+                        )),
+                        Err(_) => view.controller.cancel_export_selection(),
+                    }
+                    cx.notify();
+                });
+        })
+        .detach();
+    }
+
+    fn start_background_archive_export(
+        &mut self,
+        destination: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(job) = self.controller.begin_archive_export(destination) else {
+            return;
+        };
+        self.run_background_output(
+            job.control.clone(),
+            move |report| job.run(|phase, path| report((phase, path.to_path_buf()))),
+            |controller, (phase, path)| controller.apply_export_progress(phase, &path),
+            |controller, result| controller.finish_archive_export(result),
+            cx,
+        );
+    }
+
+    /// Run disk/codec work off the UI thread, with one bounded progress slot and
+    /// at most ten UI updates per second. Dropping the view requests cancellation
+    /// and leaves the worker alive long enough to clean its staging directory.
+    fn run_background_output<T: Send + Unpin + 'static, P: Send + 'static>(
+        &mut self,
+        control: rcr_drive::ExtractionControl,
+        run: impl FnOnce(&mut dyn FnMut(P)) -> T + Send + 'static,
+        apply: impl Fn(&mut DesktopController, P) + 'static,
+        finish: impl FnOnce(&mut DesktopController, T) + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let latest = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_progress = latest.clone();
+        let mut worker = cx.background_executor().spawn(async move {
+            run(&mut |progress| {
+                *worker_progress.lock().unwrap() = Some(progress);
+            })
+        });
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            use std::future::Future;
+            use std::pin::Pin;
+            use std::task::Poll;
+            let mut finish = Some(finish);
+            loop {
+                let mut tick = cx.background_executor().timer(Duration::from_millis(100));
+                let result = std::future::poll_fn(|context| {
+                    if let Poll::Ready(result) = Pin::new(&mut worker).poll(context) {
+                        return Poll::Ready(Some(result));
+                    }
+                    if Pin::new(&mut tick).poll(context).is_ready() {
+                        return Poll::Ready(None);
+                    }
+                    Poll::Pending
+                })
+                .await;
+                let progress = latest.lock().unwrap().take();
+                let finished = result.is_some();
+                let updated = this.update(cx, |view, cx| {
+                    if let Some(progress) = progress {
+                        apply(&mut view.controller, progress);
+                    }
+                    if let Some(result) = result {
+                        finish.take().unwrap()(&mut view.controller, result);
+                    }
+                    cx.notify();
+                });
+                if finished {
+                    break;
+                }
+                if updated.is_err() {
+                    control.cancel.store(true, Ordering::SeqCst);
+                    let _ = worker.await;
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn start_background_reverify_manifest(
         &mut self,
         manifest_path: std::path::PathBuf,
         cx: &mut Context<Self>,
     ) {
+        if self.controller.is_exporting() {
+            return;
+        }
         let journal_path = self.controller.journal_path.clone();
         self.controller.status_banner = format!(
             "Verifying saved lossless files offline: {} (background)...",
@@ -1049,6 +1193,9 @@ impl RustyCdRipperView {
     }
 
     fn start_background_single_image(&mut self, cx: &mut Context<Self>) {
+        if self.controller.is_ripping || self.controller.is_exporting() {
+            return;
+        }
         let Some(mp) = self
             .controller
             .last_outcome
@@ -1067,36 +1214,16 @@ impl RustyCdRipperView {
             .unwrap_or(&self.controller.archive_root)
             .join("Images")
             .join(mp.parent().and_then(|p| p.file_name()).unwrap_or_default());
-        self.controller.status_banner =
-            "Building verified single-image FLAC + CUE (background)...".into();
-        cx.notify();
-
-        cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { rcr_audio::build_single_image_from_manifest(&mp, &out_dir) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                match res {
-                    Ok(img_res) => {
-                        view.controller.last_single_image_path =
-                            Some(img_res.image_flac_path.clone());
-                        view.controller.status_banner = format!(
-                            "Built verified single-image FLAC + CUE ({} frames, PCM SHA-256 {}) at {}",
-                            img_res.total_frames,
-                            &img_res.combined_pcm_sha256[..12],
-                            img_res.image_flac_path.display()
-                        );
-                    }
-                    Err(e) => {
-                        view.controller.status_banner =
-                            format!("Single-image export unavailable: {e}");
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
+        let Some(job) = self.controller.begin_single_image(mp, out_dir) else {
+            return;
+        };
+        self.run_background_output(
+            job.control.clone(),
+            move |report| job.run(|phase, path| report((phase, path.to_path_buf()))),
+            |controller, (phase, path)| controller.apply_image_progress(phase, &path),
+            |controller, result| controller.finish_single_image(result),
+            cx,
+        );
     }
 
     fn render_first_run(
@@ -1145,7 +1272,7 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-archive-root")
-                            .child(format!(
+                            .button_text(format!(
                                 "Archive Root: {} [edit]",
                                 self.controller.archive_root.display()
                             ))
@@ -1158,7 +1285,7 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-portable-root")
-                            .child(format!(
+                            .button_text(format!(
                                 "Portable Root: {} [edit]",
                                 self.controller
                                     .portable_root
@@ -1211,7 +1338,7 @@ impl RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child("Run Guided Read-Only Check")
+                                    .button_text("Run Guided Read-Only Check")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_background_probe(cx);
                                     })),
@@ -1226,7 +1353,7 @@ impl RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child("Declare Manual Offset")
+                                    .button_text("Declare Manual Offset")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller
                                             .begin_inline_edit(InlineEditTarget::ManualOffset);
@@ -1243,7 +1370,7 @@ impl RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(if self.controller.offline_mode {
+                                    .button_text(if self.controller.offline_mode {
                                         "Enable Online Lookups"
                                     } else {
                                         "Stay Offline"
@@ -1264,7 +1391,7 @@ impl RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(if self.controller.write_cover_sidecar {
+                                    .button_text(if self.controller.write_cover_sidecar {
                                         "Cover Sidecar: On"
                                     } else {
                                         "Cover Sidecar: Off"
@@ -1284,7 +1411,7 @@ impl RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child("Clear Metadata Cache (Keep Audio)")
+                                    .button_text("Clear Metadata Cache (Keep Audio)")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let _ = this.controller.clear_metadata_cache_keep_audio();
                                         cx.notify();
@@ -1300,7 +1427,7 @@ impl RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(format!("UI Scale: {}%", self.controller.ui_scale_pct))
+                                    .button_text(format!("UI Scale: {}%", self.controller.ui_scale_pct))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller.cycle_ui_scale();
                                         cx.notify();
@@ -1315,7 +1442,7 @@ impl RustyCdRipperView {
                                     .rounded_md()
                                     .bg(rgb(accent))
                                     .text_color(rgb(0xFFFFFF))
-                                    .child("Proceed to Disc Workspace")
+                                    .button_text("Proceed to Disc Workspace")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         let online = !this.controller.offline_mode;
                                         this.controller.acknowledge_first_run(online);
@@ -1389,7 +1516,7 @@ impl RustyCdRipperView {
                             .bg(rgb(if affected.is_empty() { btn_bg } else { accent }))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!("Retry Affected Tracks ({})", affected.len()))
+                            .button_text(format!("Retry Affected Tracks ({})", affected.len()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.select_only_affected_tracks();
                                 cx.notify();
@@ -1405,7 +1532,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Verify Saved Files Offline")
+                            .button_text("Verify Saved Files Offline")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(mp) = this
                                     .controller
@@ -1431,7 +1558,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Save Sanitized Diagnostic Report")
+                            .button_text("Save Sanitized Diagnostic Report")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.last_diagnostics_preview =
                                     this.controller.export_last_diagnostics();
@@ -1458,7 +1585,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!(
+                            .button_text(format!(
                                 "MP3 Preset: {}",
                                 self.controller.portable_mp3_preset.label()
                             ))
@@ -1477,7 +1604,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!(
+                            .button_text(format!(
                                 "Re-encode Portable MP3 ({})",
                                 self.controller.portable_mp3_preset.label()
                             ))
@@ -1495,7 +1622,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Run Listening Advice")
+                            .button_text("Run Listening Advice")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_background_listening_advice(cx);
                             })),
@@ -1510,7 +1637,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Compute ReplayGain 2.0")
+                            .button_text("Compute ReplayGain 2.0")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_background_replaygain(cx);
                             })),
@@ -1518,6 +1645,14 @@ impl RustyCdRipperView {
                     .child(
                         div()
                             .id("btn-review-image")
+                            .debug_selector(|| "build-image".into())
+                            .opacity(
+                                if self.controller.is_ripping || self.controller.is_exporting() {
+                                    0.5
+                                } else {
+                                    1.0
+                                },
+                            )
                             .cursor_pointer()
                             .px_3()
                             .py_1()
@@ -1525,7 +1660,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Export Single-Image FLAC+CUE")
+                            .button_text("Export Single-Image FLAC+CUE")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_background_single_image(cx);
                             })),
@@ -1540,7 +1675,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Open Archive Folder")
+                            .button_text("Open Archive Folder")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(ref out) = this.controller.last_outcome {
                                     let _ = open_folder_in_os(&out.archive_dir);
@@ -1563,7 +1698,26 @@ impl RustyCdRipperView {
                     .unwrap_or("n/a (partial)");
                 Some(format!("  CTDB — TOC ID: {id} | Disc CRC32: {crc}"))
             });
+            let extraction_counts = format!(
+                "  Extraction — Secure locally: {} | Recovered locally: {} | Repeated, unconfirmed: {} | Burst: {} | Unresolved/interrupted: {}",
+                counts.secure_local,
+                counts.recovered_local,
+                counts.repeated_unconfirmed,
+                counts.burst,
+                counts.unresolved_or_interrupted
+            );
+            let reference_counts = format!(
+                "  Reference — Match: {} | Mismatch: {} | Not checked/other: {}   ||   File Check — Checked: {} | Failed: {}",
+                counts.reference_match,
+                counts.reference_mismatch,
+                counts.reference_not_checked,
+                counts.file_checked,
+                counts.file_failed
+            );
             let mut summary_box = div()
+                .id("review-counts")
+                .role(Role::Group)
+                .aria_label(format!("{extraction_counts} {reference_counts}"))
                 .p_3()
                 .bg(rgb(surface))
                 .border_1()
@@ -1572,22 +1726,8 @@ impl RustyCdRipperView {
                 .flex_col()
                 .gap_1()
                 .child("Result Counts (Separate Extraction / Reference / File Check):")
-                .child(format!(
-                    "  Extraction — Secure locally: {} | Recovered locally: {} | Repeated, unconfirmed: {} | Burst: {} | Unresolved/interrupted: {}",
-                    counts.secure_local,
-                    counts.recovered_local,
-                    counts.repeated_unconfirmed,
-                    counts.burst,
-                    counts.unresolved_or_interrupted
-                ))
-                .child(format!(
-                    "  Reference — Match: {} | Mismatch: {} | Not checked/other: {}   ||   File Check — Checked: {} | Failed: {}",
-                    counts.reference_match,
-                    counts.reference_mismatch,
-                    counts.reference_not_checked,
-                    counts.file_checked,
-                    counts.file_failed
-                ));
+                .child(extraction_counts)
+                .child(reference_counts);
             if let Some(line) = ctdb_line {
                 summary_box = summary_box.child(line);
             }
@@ -1597,6 +1737,9 @@ impl RustyCdRipperView {
         let explanations = self.controller.review_actionable_explanations();
         if !explanations.is_empty() {
             let mut exp_box = div()
+                .id("review-explanations")
+                .role(Role::Group)
+                .aria_label(explanations.join(" "))
                 .p_3()
                 .bg(rgb(surface))
                 .border_1()
@@ -1647,6 +1790,21 @@ impl RustyCdRipperView {
 
         if let Some(ref rev) = self.controller.last_reverification {
             let mut rev_box = div()
+                .id("review-reverification")
+                .role(Role::Group)
+                .aria_label(format!(
+                    "Latest reverification: {}. {}",
+                    if rev.all_passed {
+                        "all files passed"
+                    } else {
+                        "problems found"
+                    },
+                    rev.entries
+                        .iter()
+                        .map(|e| format!("Track {}: {:?}.", e.track_number.get(), e.status))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                ))
                 .p_3()
                 .bg(rgb(surface))
                 .border_1()
@@ -1719,13 +1877,48 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Clear History (Keep Audio)")
+                            .button_text("Clear History (Keep Audio)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let _ = this.controller.clear_history_keep_audio();
                                 cx.notify();
                             })),
                     ),
             );
+
+        if let Some(state) = &self.controller.archive_export {
+            let mut export_panel = div()
+                .p_3()
+                .bg(rgb(surface))
+                .border_1()
+                .border_color(rgb(border))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().child(state.description()))
+                .child(div().text_sm().text_color(rgb(muted)).child(
+                    "The copy is checked offline. Original extraction results are preserved.",
+                ));
+            if let ArchiveExportState::Completed(outcome) = state {
+                let directory = outcome.directory.clone();
+                export_panel = export_panel.child(
+                    div()
+                        .id("btn-open-export")
+                        .cursor_pointer()
+                        .px_2()
+                        .py_1()
+                        .bg(rgb(btn_bg))
+                        .button_text("Open Export")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(error) = open_folder_in_os(&directory) {
+                                this.controller.status_banner =
+                                    format!("Could not open export: {error}");
+                            }
+                            cx.notify();
+                        })),
+                );
+            }
+            panel = panel.child(export_panel);
+        }
 
         if self.controller.history.is_empty() {
             panel = panel.child(
@@ -1752,7 +1945,8 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Resume")
+                            .button_text("Resume")
+                            .aria_label(format!("Resume session {}", job.created_utc.to_rfc3339()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.controller.prepare_resume_history_job(&job_id_resume);
                                 cx.notify();
@@ -1768,7 +1962,11 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Open Folder")
+                            .button_text("Open Folder")
+                            .aria_label(format!(
+                                "Open folder for session {}",
+                                job.created_utc.to_rfc3339()
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 let _ = open_folder_in_os(&archive_dir_open);
                                 this.controller.status_banner =
@@ -1777,6 +1975,30 @@ impl RustyCdRipperView {
                             })),
                     );
                 if let Some(mp) = manifest_opt {
+                    let export_manifest = mp.clone();
+                    let export_enabled =
+                        !self.controller.is_ripping && !self.controller.is_exporting();
+                    actions = actions.child(
+                        div()
+                            .id(("hist-export", hi))
+                            .debug_selector(move || format!("hist-export-{hi}"))
+                            .cursor_pointer()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .bg(rgb(btn_bg))
+                            .border_1()
+                            .border_color(rgb(border))
+                            .opacity(if export_enabled { 1.0 } else { 0.5 })
+                            .button_text("Export Verified Copy…")
+                            .aria_label(format!(
+                                "Export verified copy of session {}",
+                                job.created_utc.to_rfc3339()
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.choose_archive_export_destination(export_manifest.clone(), cx);
+                            })),
+                    );
                     actions = actions.child(
                         div()
                             .id(("hist-verify", hi))
@@ -1787,7 +2009,11 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Verify Offline")
+                            .button_text("Verify Offline")
+                            .aria_label(format!(
+                                "Verify files offline for session {}",
+                                job.created_utc.to_rfc3339()
+                            ))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.start_background_reverify_manifest(mp.clone(), cx);
                             })),
@@ -1800,8 +2026,8 @@ impl RustyCdRipperView {
                         .border_1()
                         .border_color(rgb(border))
                         .flex()
-                        .justify_between()
-                        .items_center()
+                        .flex_col()
+                        .items_start()
                         .gap_2()
                         .child(format!(
                             "{} | {} | {:?} | {:?} | complete={} | {}",
@@ -1864,7 +2090,7 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!("Drive: {}", self.controller.active_drive_id))
+                            .button_text(format!("Drive: {}", self.controller.active_drive_id))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_background_cycle_drive(cx);
                             })),
@@ -1879,7 +2105,7 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Refresh")
+                            .button_text("Refresh")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_background_refresh_drives(cx);
                             })),
@@ -1894,7 +2120,7 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(if self.controller.can_eject() {
+                            .button_text(if self.controller.can_eject() {
                                 "Eject"
                             } else {
                                 "Eject (Locked)"
@@ -1913,8 +2139,9 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Lookup")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .button_text("Lookup")
+                            .aria_label("Look up disc on MusicBrainz")
+.on_click(cx.listener(|this, _, _, cx| {
                                 this.start_background_lookup(cx);
                             })),
                     )
@@ -1937,12 +2164,17 @@ impl Render for RustyCdRipperView {
                             }))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(if self.controller.offline_mode {
+                            .button_text(if self.controller.offline_mode {
                                 "Offline"
                             } else {
                                 "Online"
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .aria_label(if self.controller.offline_mode {
+    "Network lookups: offline"
+} else {
+    "Network lookups: online"
+})
+.on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.offline_mode = !this.controller.offline_mode;
                                 this.controller.network_disclosure_acknowledged = true;
                                 this.controller.save_settings();
@@ -1995,7 +2227,7 @@ impl Render for RustyCdRipperView {
                             }))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Setup")
+                            .button_text("Setup")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.screen = AppScreen::FirstRun;
                                 cx.notify();
@@ -2020,7 +2252,7 @@ impl Render for RustyCdRipperView {
                             }))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Workspace")
+                            .button_text("Workspace")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.screen = AppScreen::Workspace;
                                 cx.notify();
@@ -2045,7 +2277,7 @@ impl Render for RustyCdRipperView {
                             }))
                             .border_1()
                             .border_color(rgb(border))
-                            .child("Review")
+                            .button_text("Review")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.screen = AppScreen::Review;
                                 cx.notify();
@@ -2070,7 +2302,7 @@ impl Render for RustyCdRipperView {
                             }))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!("History ({})", self.controller.history.len()))
+                            .button_text(format!("History ({})", self.controller.history.len()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.screen = AppScreen::History;
                                 cx.notify();
@@ -2086,16 +2318,36 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(match self.controller.theme {
+                            .button_text(match self.controller.theme {
                                 ThemeMode::Dark => "Light",
                                 ThemeMode::Light => "Dark",
                             })
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .aria_label(match self.controller.theme {
+    ThemeMode::Dark => "Switch to light theme",
+    ThemeMode::Light => "Switch to dark theme",
+})
+.on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.toggle_theme();
                                 cx.notify();
                             })),
                     )
-                    .child(if self.controller.is_ripping {
+                    .child(if self.controller.is_building_image() {
+                        div().child(div().id("btn-cancel-image").debug_selector(|| "cancel-image".into()).cursor_pointer()
+                            .px_3().py_1().rounded_md().bg(rgb(0x7F1D1D)).text_color(rgb(0xFFFFFF))
+                            .button_text("Cancel Image")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cancel_single_image();
+                                cx.notify();
+                            })))
+                    } else if matches!(self.controller.archive_export, Some(ArchiveExportState::Running { .. })) {
+                        div().child(div().id("btn-cancel-export").debug_selector(|| "cancel-export".into()).cursor_pointer()
+                            .px_3().py_1().rounded_md().bg(rgb(0x7F1D1D)).text_color(rgb(0xFFFFFF))
+                            .button_text("Cancel Export")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cancel_archive_export();
+                                cx.notify();
+                            })))
+                    } else if self.controller.is_ripping {
                         div()
                             .flex()
                             .gap_2()
@@ -2109,7 +2361,7 @@ impl Render for RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(if self.controller.is_paused {
+                                    .button_text(if self.controller.is_paused {
                                         "Resume"
                                     } else {
                                         "Pause"
@@ -2128,7 +2380,7 @@ impl Render for RustyCdRipperView {
                                     .rounded_md()
                                     .bg(rgb(0xB91C1C))
                                     .text_color(rgb(0xFFFFFF))
-                                    .child("Cancel")
+                                    .button_text("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller.request_cancel();
                                         cx.notify();
@@ -2142,9 +2394,9 @@ impl Render for RustyCdRipperView {
                                 .px_3()
                                 .py_1()
                                 .rounded_md()
-                                .bg(rgb(accent))
+                                .bg(rgb(if self.controller.can_rip() { accent } else { btn_bg }))
                                 .text_color(rgb(0xFFFFFF))
-                                .child(match self.controller.mode {
+                                .button_text(match self.controller.mode {
                                     ExtractionMode::Secure => "Rip (Secure)",
                                     ExtractionMode::TestAndCopy => "Rip (Test & Copy)",
                                     ExtractionMode::Burst => "Rip (Burst)",
@@ -2282,7 +2534,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-album-title")
-                            .child(format!("Album: {album_title} [edit]"))
+                            .button_text(format!("Album: {album_title} [edit]"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller
                                     .begin_inline_edit(InlineEditTarget::AlbumTitle);
@@ -2292,7 +2544,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-album-artist")
-                            .child(format!("Artist: {album_artist} [edit]"))
+                            .button_text(format!("Artist: {album_artist} [edit]"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller
                                     .begin_inline_edit(InlineEditTarget::AlbumArtist);
@@ -2302,7 +2554,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-album-date")
-                            .child(format!("Date: {album_date} [edit]"))
+                            .button_text(format!("Date: {album_date} [edit]"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller
                                     .begin_inline_edit(InlineEditTarget::ReleaseDate);
@@ -2312,7 +2564,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-album-genre")
-                            .child(format!("Genre: {album_genre} [edit]"))
+                            .button_text(format!("Genre: {album_genre} [edit]"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.begin_inline_edit(InlineEditTarget::Genre);
                                 cx.notify();
@@ -2325,7 +2577,7 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("edit-orig-date")
-                                    .child(format!(
+                                    .button_text(format!(
                                         "Orig: {} [edit]",
                                         self.controller
                                             .metadata
@@ -2343,7 +2595,7 @@ impl Render for RustyCdRipperView {
                             .child(
                                 div()
                                     .id("edit-disc-num")
-                                    .child(format!(
+                                    .button_text(format!(
                                         "Disc {}/{} [edit]",
                                         self.controller
                                             .metadata
@@ -2362,18 +2614,22 @@ impl Render for RustyCdRipperView {
                                         cx.notify();
                                     })),
                             )
-                            .child(div().id("edit-disc-total").child("[total]").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.controller
-                                        .begin_inline_edit(InlineEditTarget::DiscTotal);
-                                    cx.notify();
-                                }),
-                            )),
+                            .child(
+                                div()
+                                    .id("edit-disc-total")
+                                    .button_text("[total]")
+                                    .aria_label("Edit disc total")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.controller
+                                            .begin_inline_edit(InlineEditTarget::DiscTotal);
+                                        cx.notify();
+                                    })),
+                            ),
                     )
                     .child(
                         div()
                             .id("edit-edition")
-                            .child(format!(
+                            .button_text(format!(
                                 "Edition: {} [edit]",
                                 self.controller
                                     .metadata
@@ -2402,7 +2658,7 @@ impl Render for RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(if is_compilation {
+                                    .button_text(if is_compilation {
                                         "Compilation: Yes"
                                     } else {
                                         "Compilation: No"
@@ -2422,7 +2678,8 @@ impl Render for RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child("Search MB")
+                                    .button_text("Search MB")
+                                    .aria_label("Search MusicBrainz")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller
                                             .begin_inline_edit(InlineEditTarget::SearchQuery);
@@ -2439,7 +2696,8 @@ impl Render for RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child("CD-Text")
+                                    .button_text("CD-Text")
+                                    .aria_label("Read CD-Text")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_background_cdtext(cx);
                                     })),
@@ -2462,7 +2720,8 @@ impl Render for RustyCdRipperView {
                                     .border_1()
                                     .border_color(rgb(border))
                                     .rounded_sm()
-                                    .child("Fetch")
+                                    .button_text("Fetch")
+                                    .aria_label("Fetch cover art")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_background_cover_fetch(cx);
                                     })),
@@ -2477,7 +2736,8 @@ impl Render for RustyCdRipperView {
                                     .border_1()
                                     .border_color(rgb(border))
                                     .rounded_sm()
-                                    .child("Local")
+                                    .button_text("Local")
+                                    .aria_label("Choose local cover art")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller
                                             .begin_inline_edit(InlineEditTarget::LocalCoverPath);
@@ -2494,7 +2754,8 @@ impl Render for RustyCdRipperView {
                                     .border_1()
                                     .border_color(rgb(border))
                                     .rounded_sm()
-                                    .child("Clear")
+                                    .button_text("Clear")
+                                    .aria_label("Remove cover art")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller.remove_cover_art();
                                         cx.notify();
@@ -2508,7 +2769,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-album-dir-template")
-                            .child(format!(
+                            .button_text(format!(
                                 "Dir Tpl: {} [edit]",
                                 self.controller.naming.album_dir_template
                             ))
@@ -2521,7 +2782,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .id("edit-naming-template")
-                            .child(format!(
+                            .button_text(format!(
                                 "Track Tpl: {} [edit]",
                                 if is_compilation {
                                     &self.controller.naming.compilation_track_template
@@ -2550,7 +2811,7 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!(
+                            .button_text(format!(
                                 "Mode: {:?} (click to switch)",
                                 self.controller.mode
                             ))
@@ -2569,7 +2830,7 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!("Format: {formats_label} (click to switch)"))
+                            .button_text(format!("Format: {formats_label} (click to switch)"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.cycle_lossless_format();
                                 cx.notify();
@@ -2585,7 +2846,7 @@ impl Render for RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .child(format!(
+                            .button_text(format!(
                                 "Portable MP3: {} (click to cycle)",
                                 self.controller.portable_mp3_target_label()
                             ))
@@ -2618,7 +2879,10 @@ impl Render for RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(format!("Undo ({})", self.controller.undo_stack.len()))
+                                    .button_text(format!(
+                                        "Undo ({})",
+                                        self.controller.undo_stack.len()
+                                    ))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.controller.undo_metadata_edit();
                                         cx.notify();
@@ -2634,7 +2898,7 @@ impl Render for RustyCdRipperView {
                                     .bg(rgb(btn_bg))
                                     .border_1()
                                     .border_color(rgb(border))
-                                    .child(if self.controller.pending_discard_confirmation {
+                                    .button_text(if self.controller.pending_discard_confirmation {
                                         "Confirm Discard?"
                                     } else {
                                         "Discard Edits"
@@ -2723,7 +2987,8 @@ impl Render for RustyCdRipperView {
                                 .text_color(rgb(if is_selected { 0xFFFFFF } else { fg }))
                                 .border_1()
                                 .border_color(rgb(if is_selected { accent } else { border }))
-                                .child(label)
+                                .button_text(label)
+                                .aria_selected(is_selected)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.controller.select_release_candidate(ci);
                                     this.start_background_enrich_release(
@@ -2773,6 +3038,18 @@ impl Render for RustyCdRipperView {
                 for (idx, row) in self.controller.track_rows.iter().enumerate() {
                     let is_focused = idx == self.controller.focused_row;
                     let sel_mark = if row.selected { "[x]" } else { "[ ]" };
+                    let row_label = format!(
+                        "Track {}: {}, {}, {}, {}% complete. Extraction: {}. Reference: {}. File check: {}.",
+                        row.number.get(),
+                        row.title,
+                        row.artist,
+                        row.duration_label,
+                        row.progress_pct,
+                        row.extraction_badge,
+                        row.reference_badge,
+                        row.file_check_badge
+                    );
+                    let row_details = row.problem_details_text().join("; ");
                     let mut row_el = div()
                         .id(("track-row", idx))
                         .flex()
@@ -2790,6 +3067,12 @@ impl Render for RustyCdRipperView {
                                 .child(
                                     div()
                                         .id(("track-sel", idx))
+                                        .role(Role::Button)
+                                        .aria_label(row_label)
+                                        .aria_description(row_details)
+                                        .aria_selected(row.selected)
+                                        .aria_expanded(row.expanded)
+                                        .when(is_focused, |row| row.aria_active_descendant())
                                         .flex_1()
                                         .flex()
                                         .items_center()
@@ -2835,11 +3118,20 @@ impl Render for RustyCdRipperView {
                                                 .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
-                                                .child(if row.selected {
+                                                .button_text(if row.selected {
                                                     "Deselect"
                                                 } else {
                                                     "Select"
                                                 })
+                                                .aria_label(format!(
+                                                    "{} track {}",
+                                                    if row.selected {
+                                                        "Deselect"
+                                                    } else {
+                                                        "Select"
+                                                    },
+                                                    row.number.get()
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.controller.toggle_track_selection(idx);
                                                     cx.notify();
@@ -2854,7 +3146,11 @@ impl Render for RustyCdRipperView {
                                                 .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
-                                                .child("Title")
+                                                .button_text("Title")
+                                                .aria_label(format!(
+                                                    "Edit title of track {}",
+                                                    row.number.get()
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.controller.begin_inline_edit(
                                                         InlineEditTarget::TrackTitle(idx),
@@ -2871,7 +3167,11 @@ impl Render for RustyCdRipperView {
                                                 .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
-                                                .child("Artist")
+                                                .button_text("Artist")
+                                                .aria_label(format!(
+                                                    "Edit artist of track {}",
+                                                    row.number.get()
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.controller.begin_inline_edit(
                                                         InlineEditTarget::TrackArtist(idx),
@@ -2888,7 +3188,11 @@ impl Render for RustyCdRipperView {
                                                 .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
-                                                .child("Comp")
+                                                .button_text("Comp")
+                                                .aria_label(format!(
+                                                    "Edit composer of track {}",
+                                                    row.number.get()
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.controller.begin_inline_edit(
                                                         InlineEditTarget::TrackComposer(idx),
@@ -2905,7 +3209,11 @@ impl Render for RustyCdRipperView {
                                                 .bg(rgb(btn_bg))
                                                 .border_1()
                                                 .border_color(rgb(border))
-                                                .child("ISRC")
+                                                .button_text("ISRC")
+                                                .aria_label(format!(
+                                                    "Edit ISRC of track {}",
+                                                    row.number.get()
+                                                ))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.controller.begin_inline_edit(
                                                         InlineEditTarget::TrackIsrc(idx),
@@ -2947,6 +3255,9 @@ impl Render for RustyCdRipperView {
         };
 
         let footer = div()
+            .id("status")
+            .role(Role::Status)
+            .aria_label(self.controller.status_banner.clone())
             .px_4()
             .py_2()
             .bg(rgb(surface))
@@ -2956,6 +3267,9 @@ impl Render for RustyCdRipperView {
 
         let scaled_font_px = 14.0 * (self.controller.ui_scale_pct as f32) / 100.0;
         div()
+            .id("root")
+            .role(Role::Application)
+            .aria_label("Rusty CD Ripper")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()

@@ -1,6 +1,6 @@
 use rcr_app::{
     AppError, FailPoint, Journal, JournalError, PublishError, RipRequest, RipService,
-    export_sanitized_diagnostics, resolve_safe_destination,
+    export_sanitized_diagnostics,
 };
 use rcr_audio::{AudioCodec, Mp3Encoder, Mp3Preset, parse_and_validate_cue};
 use rcr_core::{
@@ -8,7 +8,6 @@ use rcr_core::{
     GOLDEN_TRACK2_SHA256, TrackNumber,
 };
 use rcr_drive::{ExtractionControl, FixtureConfig, GeneratorKind, SimulatedDrive};
-use std::path::Path;
 use tempfile::tempdir;
 
 fn night_sessions_disc2_metadata() -> AlbumMetadata {
@@ -328,7 +327,7 @@ fn storage_full_drive_lock_symlink_rejection_journal_downgrade_and_privacy_redac
         std::fs::create_dir_all(&archive_root).unwrap();
         std::os::unix::fs::symlink(&outside, archive_root.join("escape")).unwrap();
         let sym_err =
-            resolve_safe_destination(&archive_root, Path::new("escape"), Path::new("01.flac"))
+            rcr_app::resolve_safe_destination(&archive_root, "escape".as_ref(), "01.flac".as_ref())
                 .unwrap_err();
         assert!(matches!(sym_err, PublishError::UnsafePath(_)));
     }

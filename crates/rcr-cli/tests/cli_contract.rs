@@ -109,6 +109,36 @@ fn cli_drives_inspect_simulate_rip_and_verify_contract() {
         .unwrap();
     assert_eq!(ver_ok.status.code(), Some(0));
 
+    let export_dir = dir.path().join("verified-copy");
+    let export = Command::new(rcr_bin())
+        .arg("export-archive")
+        .arg(&mp)
+        .arg("--output")
+        .arg(&export_dir)
+        .arg("--json")
+        .output()
+        .unwrap();
+    assert_eq!(
+        export.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&export.stdout).unwrap();
+    assert_eq!(receipt["receipt"]["status"], "verified_export");
+    assert_eq!(
+        std::fs::read(export_dir.join("album.rip.json")).unwrap(),
+        std::fs::read(&mp).unwrap()
+    );
+    let collision = Command::new(rcr_bin())
+        .arg("export-archive")
+        .arg(&mp)
+        .arg("--output")
+        .arg(&export_dir)
+        .output()
+        .unwrap();
+    assert_eq!(collision.status.code(), Some(5));
+
     // Corrupt Track 1 FLAC -> `rcr verify` MUST exit 4 (integrity conflict)!
     let t1_file = mp
         .parent()
@@ -124,6 +154,15 @@ fn cli_drives_inspect_simulate_rip_and_verify_contract() {
         .output()
         .unwrap();
     assert_eq!(ver_bad.status.code(), Some(4));
+    let corrupt_export = Command::new(rcr_bin())
+        .arg("export-archive")
+        .arg(&mp)
+        .arg("--output")
+        .arg(dir.path().join("corrupt-copy"))
+        .output()
+        .unwrap();
+    assert_eq!(corrupt_export.status.code(), Some(4));
+    assert!(!dir.path().join("corrupt-copy").exists());
 }
 
 #[test]
@@ -467,6 +506,19 @@ fn cli_dual_lossless_compilation_barcode_offline_and_privacy_clear_commands() {
     assert!(img_dir.join("album.flac").exists());
     assert!(img_dir.join("album.image.cue").exists());
     assert!(img_dir.join("coverage.json").exists());
+    let image_bytes = std::fs::read(img_dir.join("album.flac")).unwrap();
+    let repeated_image = Command::new(rcr_bin())
+        .arg("image")
+        .arg(flac_dir.join("album.rip.json"))
+        .arg("--output")
+        .arg(&img_dir)
+        .output()
+        .unwrap();
+    assert_eq!(repeated_image.status.code(), Some(5));
+    assert_eq!(
+        std::fs::read(img_dir.join("album.flac")).unwrap(),
+        image_bytes
+    );
 
     // 1g. `rcr replaygain` computes non-destructive ReplayGain 2.0 album & track tags!
     let rg_out = Command::new(rcr_bin())

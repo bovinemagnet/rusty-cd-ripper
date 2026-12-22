@@ -51,6 +51,8 @@ pub enum FaultKind {
     MediaChange { on_attempt: u32 },
     /// Simulates USB unplug / disconnect on read attempt.
     Disconnect { on_attempt: u32 },
+    /// Simulates the disc leaving the tray on read attempt.
+    MediaRemoved { on_attempt: u32 },
     /// Marks provenance as having hidden internal retries.
     HiddenRetries,
     /// Systematic repeatable corruption on every read (for local-agree + external-mismatch test).
@@ -478,6 +480,12 @@ impl Drive for SimulatedDrive {
                         if attempt == on_attempt {
                             self.disconnected = true;
                             return Err(DriveError::Disconnected);
+                        }
+                    }
+                    FaultKind::MediaRemoved { on_attempt } => {
+                        if attempt == on_attempt {
+                            self.media_present = false;
+                            return Err(DriveError::NoMedia);
                         }
                     }
                     FaultKind::HiddenRetries => {

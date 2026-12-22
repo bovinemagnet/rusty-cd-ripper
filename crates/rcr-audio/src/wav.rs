@@ -1,4 +1,4 @@
-use crate::encoder::{AudioCodec, Encoder, StagedFile, hash_file_sha256};
+use crate::encoder::{AudioCodec, Encoder, StagedFile, hash_file_sha256_cancellable};
 use crate::spool::AudioError;
 use hound::{SampleFormat, WavSpec, WavWriter};
 use rcr_core::{BITS_PER_SAMPLE, CHANNELS, SAMPLE_RATE_HZ};
@@ -60,15 +60,24 @@ impl Encoder for WavEncoder {
         Ok(())
     }
 
-    fn finish(self: Box<Self>) -> Result<StagedFile, AudioError> {
+    fn finish_cancellable(
+        self: Box<Self>,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<StagedFile, AudioError> {
+        if cancelled() {
+            return Err(AudioError::Cancelled);
+        }
         let path = self.path;
         let total_frames = self.total_frames;
         self.writer
             .finalize()
             .map_err(|e| AudioError::Wav(e.to_string()))?;
-        let file = File::open(&path)?;
-        file.sync_all()?;
-        let (file_sha256, byte_length) = hash_file_sha256(&path)?;
+        // Windows only flushes handles opened with write access.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .sync_all()?;
+        let (file_sha256, byte_length) = hash_file_sha256_cancellable(&path, cancelled)?;
         Ok(StagedFile {
             path,
             codec: AudioCodec::Wav,

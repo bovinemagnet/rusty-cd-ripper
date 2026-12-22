@@ -623,3 +623,86 @@ fn gpui_platform_enables_native_font_and_windowing_features() {
         "gpui_platform must enable Linux windowing backends: {gpui_platform_line}"
     );
 }
+
+#[test]
+fn metadata_survives_refresh_restart_and_discard_without_enabling_empty_rips() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("journal.sqlite");
+    let mut ctrl = DesktopController::new(Journal::open(&db).unwrap(), dir.path().join("archive"));
+    let mut drive = SimulatedDrive::from_fixture("sim:golden", FixtureConfig::default());
+    ctrl.load_drive(&mut drive).unwrap();
+    let baseline = ctrl.metadata.clone().unwrap();
+    ctrl.edit_album_title("Edited compilation");
+    ctrl.begin_inline_edit(rcr_desktop::InlineEditTarget::TrackArtist(0));
+    ctrl.active_edit.as_mut().unwrap().1 = "Track Artist".into();
+    ctrl.commit_inline_edit();
+    ctrl.begin_inline_edit(rcr_desktop::InlineEditTarget::DiscNumber);
+    ctrl.active_edit.as_mut().unwrap().1 = "2".into();
+    ctrl.commit_inline_edit();
+    let expected = ctrl.metadata.clone().unwrap();
+    let undo_len = ctrl.undo_stack.len();
+    ctrl.load_drive(&mut drive).unwrap();
+    assert_eq!(ctrl.metadata.as_ref(), Some(&expected));
+    assert_eq!(ctrl.undo_stack.len(), undo_len);
+    assert_eq!(ctrl.track_rows[0].artist, "Track Artist");
+    drop(ctrl);
+    let mut restarted =
+        DesktopController::new(Journal::open(&db).unwrap(), dir.path().join("archive"));
+    restarted.load_drive(&mut drive).unwrap();
+    assert_eq!(restarted.metadata.as_ref(), Some(&expected));
+    assert_eq!(restarted.metadata.as_ref().unwrap().disc_number, 2);
+    assert!(restarted.request_discard_edits(true));
+    drop(restarted);
+    let mut restarted =
+        DesktopController::new(Journal::open(&db).unwrap(), dir.path().join("archive"));
+    restarted.load_drive(&mut drive).unwrap();
+    assert_eq!(restarted.metadata.as_ref(), Some(&baseline));
+    for row in &mut restarted.track_rows {
+        row.selected = false;
+    }
+    assert!(!restarted.can_rip());
+    assert_eq!(
+        restarted.build_rip_request(false).selected_tracks,
+        Some(vec![])
+    );
+}
+
+#[test]
+fn history_resume_restores_partial_job_settings_and_rejects_new_edits() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("journal.sqlite");
+    let service = rcr_app::RipService::new(Journal::open(&db).unwrap());
+    let mut drive = SimulatedDrive::from_fixture("sim:golden", FixtureConfig::default());
+    let mut req = rcr_app::RipRequest::default_secure_flac(dir.path().join("Original"));
+    req.selected_tracks = Some(vec![TrackNumber::new(2).unwrap()]);
+    let original = service
+        .run_rip(
+            &mut drive,
+            &req,
+            &rcr_drive::ExtractionControl::default(),
+            None,
+        )
+        .unwrap();
+    drop(service);
+    let mut ctrl = DesktopController::new(Journal::open(&db).unwrap(), dir.path().join("Changed"));
+    ctrl.load_drive(&mut drive).unwrap();
+    ctrl.prepare_resume_history_job(&original.job_id);
+    assert_eq!(ctrl.archive_root, req.archive_root);
+    assert!(!ctrl.track_rows[0].selected);
+    assert!(ctrl.track_rows[1].selected);
+    assert_eq!(
+        ctrl.build_rip_request(false).selected_tracks,
+        req.selected_tracks
+    );
+    let resumed = ctrl.run_extraction(&mut drive, false).unwrap();
+    assert_eq!(resumed.manifest.tracks.len(), 1);
+    assert_eq!(
+        resumed.manifest.tracks[0].number,
+        TrackNumber::new(2).unwrap()
+    );
+    ctrl.edit_album_title("Changed after arming resume");
+    assert!(matches!(
+        ctrl.run_extraction(&mut drive, false),
+        Err(rcr_app::AppError::SessionIdentityMismatch(_))
+    ));
+}

@@ -1,5 +1,10 @@
 # Troubleshooting Guide
 
+For archive transfer and package-specific limitations, see [Release and export
+instructions](RELEASE.md). `rcr export-archive` provides verified offline transfer
+to a new directory without hard links; it still requires exclusive directory
+rename support from the destination filesystem.
+
 ## Unqualified Drive / "Repeated, unconfirmed" Result
 - **Why**: Rusty CD Ripper only awards **Secure locally** when accurate stream behaviour, cache policy (non-caching or validated eviction), and signed sample offset are proven with dated evidence. Changing firmware or a USB bridge invalidates previous qualification.
 - **Action**: Run a guided read-only probe, calibrate drive offset against a known pressing, or try a qualified drive.
@@ -29,3 +34,12 @@
 ## Clearing Metadata Cache or Session History Without Deleting Audio
 - **Desktop**: Use **Clear Metadata Cache (Keep Audio)** on the **Setup** screen, or **Clear History (Keep Audio)** on the **History** screen.
 - **CLI**: Run `rcr clear-cache --cache-db <PATH>` or `rcr clear-history --db <PATH>`. Neither command modifies archived audio files.
+
+## Resume Settings Changed or Legacy Session
+- Resume freezes the original track selection, metadata, output formats and roots, naming, extraction policy, and drive correction/capabilities. Restore those settings before retrying. Desktop History restores the saved request automatically; changing extraction settings requires a new job.
+- Journals migrate to schema v3 with a backup that includes committed WAL data. Older jobs without frozen settings, or jobs without an original disc PCM anchor, cannot be safely resumed. Existing archives remain available for offline verification and portable re-encoding.
+- Manual disc metadata is saved locally and survives refresh and restart. Discard restores the saved baseline; clearing session history does not delete these metadata drafts or audio.
+
+## Destination Does Not Support Atomic Publication
+- Audio publication requires atomic no-clobber hard links on the destination filesystem. Unsupported filesystems fail without writing a partial file at its final filename; the same rule applies to ALAC/Opus derivatives.
+- Choose a supported local archive destination. A separate verified-export workflow for network shares and filesystems without these guarantees remains future work.
