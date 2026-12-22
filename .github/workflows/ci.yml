@@ -49,6 +49,9 @@ jobs:
 
   supply-chain:
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      checks: write # cargo-audit publishes its report as a check run
     steps:
       - uses: actions/checkout@v7
       - name: Check dependency advisories (cargo-audit)
