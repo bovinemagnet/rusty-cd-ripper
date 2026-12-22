@@ -28,6 +28,7 @@ def require(condition, message):
 def extract_checked(archive, destination):
     """Validate the entire ZIP before writing files; never materialize links."""
     seen = set()
+    checked = []
     with zipfile.ZipFile(archive) as source:
         require(sum(e.file_size for e in source.infolist()) <= 4 * 1024**3,
                 "Package expands beyond the 4 GiB verification limit")
@@ -35,6 +36,8 @@ def extract_checked(archive, destination):
             # The raw name: zipfile rewrites backslashes in `filename` on Windows.
             relative = entry.orig_filename[:-1] if entry.is_dir() else entry.orig_filename
             path = safe_relative(relative)
+            # A Unicode-path extra field can also override the validated name.
+            require(entry.filename == entry.orig_filename, f"Ambiguous ZIP entry name: {relative}")
             require(path.parts[0] == archive.stem, f"Unexpected ZIP root: {relative}")
             key = str(path).casefold()
             require(key not in seen, f"Duplicate ZIP path: {relative}")
@@ -43,8 +46,8 @@ def extract_checked(archive, destination):
             kind = stat.S_IFMT(mode)
             require(kind in (0, stat.S_IFDIR if entry.is_dir() else stat.S_IFREG),
                     f"Non-regular ZIP entry: {relative}")
-        for entry in source.infolist():
-            path = destination / entry.filename
+            checked.append((entry, destination / path))
+        for entry, path in checked:
             if entry.is_dir():
                 path.mkdir(parents=True, exist_ok=True)
             else:

@@ -4,11 +4,13 @@ import io
 import json
 from pathlib import Path
 import stat
+import struct
 import sys
 import tarfile
 import tempfile
 import unittest
 import zipfile
+import zlib
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
@@ -194,6 +196,16 @@ class ReleasePackageTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "Unsafe relative path"):
                     verify.verify_package(self.zip_tree((entry, b"x")))
         self.assertFalse((self.root / "escaped").exists())
+
+    def test_zip_unicode_path_override_cannot_redirect_extraction(self):
+        self.package_tree()
+        name = "test-package/harmless"
+        # Newer Pythons replace ZipInfo.filename with this field's path on read.
+        field = struct.pack("<BL", 1, zlib.crc32(name.encode())) + b"test-package/../escaped"
+        entry = zipfile.ZipInfo(name)
+        entry.extra = struct.pack("<HH", 0x7075, len(field)) + field
+        with self.assertRaises(ValueError):
+            verify.verify_package(self.zip_tree((entry, b"x")))
 
     def test_zip_case_collision_is_rejected(self):
         self.package_tree()
