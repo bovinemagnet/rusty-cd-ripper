@@ -17,11 +17,11 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-rcr-core = { path = "crates/rcr-core" }
-rcr-drive = { path = "crates/rcr-drive" }
-rcr-audio = { path = "crates/rcr-audio" }
-rcr-providers = { path = "crates/rcr-providers" }
-rcr-app = { path = "crates/rcr-app" }
+rcr-core = { path = "crates/rcr-core", version = "0.1.0" }
+rcr-drive = { path = "crates/rcr-drive", version = "0.1.0" }
+rcr-audio = { path = "crates/rcr-audio", version = "0.1.0" }
+rcr-providers = { path = "crates/rcr-providers", version = "0.1.0" }
+rcr-app = { path = "crates/rcr-app", version = "0.1.0" }
 
 base64 = "0.22.1"
 chrono = { version = "0.4.46", features = ["serde"] }
