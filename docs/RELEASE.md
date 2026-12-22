@@ -54,8 +54,8 @@ temporary synthetic disc and journal; it tests rip, verified export, offline
 verification and single-image generation, including exact PCM and disc-two CUE
 metadata. It never accesses an optical drive or the user's journal. Only run
 `--smoke` on a package you trust: checksums establish integrity, not publisher
-authenticity. macOS CI builds and smoke-tests a development package; packaging
-regression tests run on all three CI operating systems.
+authenticity. CI builds and smoke-tests a development package, and runs the
+packaging regression tests, on Linux, macOS and Windows.
 
 macOS packaging rejects dependencies on non-system dynamic libraries and derives
 the minimum OS version from the built executables. That linker minimum is not a

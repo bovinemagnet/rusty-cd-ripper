@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def run(*args):
-    return subprocess.run(args, cwd=ROOT, check=True, text=True,
+    return subprocess.run(args, cwd=ROOT, check=True, encoding="utf-8",
                           stdout=subprocess.PIPE).stdout
 
 

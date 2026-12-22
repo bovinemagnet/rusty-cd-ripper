@@ -131,7 +131,7 @@ def smoke(cli, info, work):
             "Smoke test requires a native host package")
 
     def run(*args):
-        result = subprocess.run([str(cli), *map(str, args)], cwd=work, text=True,
+        result = subprocess.run([str(cli), *map(str, args)], cwd=work, encoding="utf-8",
                                 capture_output=True, timeout=180)
         require(result.returncode == 0, f"Packaged CLI failed: {result.stderr}")
         return result.stdout
