@@ -189,8 +189,10 @@ class ReleasePackageTests(unittest.TestCase):
         self.package_tree()
         for path in ("test-package/../escaped", "test-package\\escaped", "/absolute", "C:/absolute"):
             with self.subTest(path=path):
+                entry = zipfile.ZipInfo("placeholder")
+                entry.filename = path  # ZipInfo() rewrites backslashes on Windows
                 with self.assertRaisesRegex(ValueError, "Unsafe relative path"):
-                    verify.verify_package(self.zip_tree((path, b"x")))
+                    verify.verify_package(self.zip_tree((entry, b"x")))
         self.assertFalse((self.root / "escaped").exists())
 
     def test_zip_case_collision_is_rejected(self):

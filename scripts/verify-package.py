@@ -32,7 +32,8 @@ def extract_checked(archive, destination):
         require(sum(e.file_size for e in source.infolist()) <= 4 * 1024**3,
                 "Package expands beyond the 4 GiB verification limit")
         for entry in source.infolist():
-            relative = entry.filename[:-1] if entry.is_dir() else entry.filename
+            # The raw name: zipfile rewrites backslashes in `filename` on Windows.
+            relative = entry.orig_filename[:-1] if entry.is_dir() else entry.orig_filename
             path = safe_relative(relative)
             require(path.parts[0] == archive.stem, f"Unexpected ZIP root: {relative}")
             key = str(path).casefold()

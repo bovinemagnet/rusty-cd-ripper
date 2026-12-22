@@ -72,8 +72,11 @@ impl Encoder for WavEncoder {
         self.writer
             .finalize()
             .map_err(|e| AudioError::Wav(e.to_string()))?;
-        let file = File::open(&path)?;
-        file.sync_all()?;
+        // Windows only flushes handles opened with write access.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)?
+            .sync_all()?;
         let (file_sha256, byte_length) = hash_file_sha256_cancellable(&path, cancelled)?;
         Ok(StagedFile {
             path,
