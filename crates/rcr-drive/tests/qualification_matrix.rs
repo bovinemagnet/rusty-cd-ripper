@@ -603,6 +603,69 @@ fn mmc_cdb_builders_sense_decoder_and_probe() {
 }
 
 #[test]
+fn removed_media_stops_reads_in_every_phase_exactly_like_a_disconnect() {
+    // FR-01 & ADR-04 §5: burst, pass A, pass B, recovery rereads and cache eviction.
+    let phases = [
+        ("burst", ExtractionMode::Burst, 100, 1, false, 0),
+        ("pass A", ExtractionMode::Secure, 100, 1, false, 0),
+        ("pass B", ExtractionMode::Secure, 100, 2, false, 0),
+        ("recovery", ExtractionMode::Secure, 100, 3, true, 0),
+        ("eviction", ExtractionMode::Secure, 500, 1, false, 64),
+    ];
+    for (phase, mode, lba, on_attempt, corrupt_first, cache_sectors) in phases {
+        let run = |fault: FaultKind| {
+            let mut faults = vec![ScriptedFault {
+                lba: Lba(lba),
+                fault,
+            }];
+            if corrupt_first {
+                faults.push(ScriptedFault {
+                    lba: Lba(lba),
+                    fault: FaultKind::CorruptByte {
+                        attempt: Some(1),
+                        byte_offset: 0,
+                        xor_mask: 0xFF,
+                    },
+                });
+            }
+            let mut drive = SimulatedDrive::from_fixture(
+                "sim-removed",
+                FixtureConfig {
+                    cache_sectors,
+                    faults,
+                    ..FixtureConfig::default()
+                },
+            );
+            if cache_sectors > 0 {
+                drive.profile_mut().caps.cache_policy = CachePolicy::EvictionValidated {
+                    cache_bound_sectors: cache_sectors,
+                    margin_sectors: 32,
+                };
+            }
+            let snap = drive.inspect().unwrap();
+            let out = TrackExtractor::default()
+                .extract_track(
+                    &mut drive,
+                    &snap,
+                    &snap.layout.audio_tracks[0],
+                    mode,
+                    &ExtractionControl::default(),
+                    None,
+                )
+                .unwrap();
+            (out.result, out.has_pcm(), drive.total_commands())
+        };
+        let disconnected = run(FaultKind::Disconnect { on_attempt });
+        assert_eq!(disconnected.0, ExtractionResult::Interrupted, "{phase}");
+        assert_eq!(
+            run(FaultKind::MediaRemoved { on_attempt }),
+            disconnected,
+            "{phase}"
+        );
+    }
+}
+
+#[test]
 fn cancel_acknowledges_well_within_prd_section_7_250ms_target() {
     let mut drive = SimulatedDrive::from_fixture("sim-cancel-lat", FixtureConfig::default());
     let snap = drive.inspect().unwrap();

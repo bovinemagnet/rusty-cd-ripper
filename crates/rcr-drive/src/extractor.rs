@@ -365,7 +365,11 @@ impl TrackExtractor {
                         cb(done, total_sectors, 1, false);
                     }
                 }
-                Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
+                Err(
+                    DriveError::MediaChanged { .. }
+                    | DriveError::NoMedia
+                    | DriveError::Disconnected,
+                ) => {
                     return Ok(interrupted_outcome(Lba(cursor), Lba(end)));
                 }
                 Err(_) => {
@@ -530,7 +534,11 @@ impl TrackExtractor {
                         independent_available,
                     )?;
                 }
-                Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
+                Err(
+                    DriveError::MediaChanged { .. }
+                    | DriveError::NoMedia
+                    | DriveError::Disconnected,
+                ) => {
                     return Ok(interrupted_outcome(Lba(cursor), Lba(raw_end)));
                 }
                 Err(_) => {
@@ -619,7 +627,11 @@ impl TrackExtractor {
                         pass_b_independent,
                     )?;
                 }
-                Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
+                Err(
+                    DriveError::MediaChanged { .. }
+                    | DriveError::NoMedia
+                    | DriveError::Disconnected,
+                ) => {
                     return Ok(interrupted_outcome(Lba(cursor_b), Lba(raw_end)));
                 }
                 Err(_) => {
@@ -851,7 +863,11 @@ impl TrackExtractor {
                                     );
                                 }
                             }
-                            Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
+                            Err(
+                                DriveError::MediaChanged { .. }
+                                | DriveError::NoMedia
+                                | DriveError::Disconnected,
+                            ) => {
                                 return Ok(interrupted_outcome(target_lba, Lba(raw_end)));
                             }
                             Err(DriveError::Timeout(_)) => {
@@ -1179,7 +1195,11 @@ impl TrackExtractor {
                     Ok(_) => {
                         cur += count as i32;
                     }
-                    Err(DriveError::MediaChanged { .. } | DriveError::Disconnected) => {
+                    Err(
+                        DriveError::MediaChanged { .. }
+                        | DriveError::NoMedia
+                        | DriveError::Disconnected,
+                    ) => {
                         return Err(Box::new(interrupted_outcome(Lba(cur), target_end)));
                     }
                     Err(_) => {

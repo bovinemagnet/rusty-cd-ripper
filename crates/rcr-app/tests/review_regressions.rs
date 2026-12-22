@@ -1,7 +1,9 @@
 use rcr_app::{AppError, Journal, RipRequest, RipService};
 use rcr_audio::AudioCodec;
-use rcr_core::{EventKind, JobPhase, OffsetCorrection, OffsetSource, TrackNumber};
-use rcr_drive::{ExtractionControl, FixtureConfig, SimulatedDrive};
+use rcr_core::{
+    EventKind, ExtractionResult, JobPhase, OffsetCorrection, OffsetSource, TrackNumber,
+};
+use rcr_drive::{ExtractionControl, FaultKind, FixtureConfig, ScriptedFault, SimulatedDrive};
 use std::sync::atomic::Ordering;
 
 #[test]
@@ -272,4 +274,35 @@ fn missing_original_pcm_anchor_blocks_resume() {
         svc.run_rip(&mut drive, &resume, &ExtractionControl::default(), None),
         Err(AppError::SessionIdentityMismatch(_))
     ));
+}
+
+#[test]
+fn removing_the_disc_mid_rip_keeps_completed_tracks_and_records_interruption() {
+    let dir = tempfile::tempdir().unwrap();
+    let svc = RipService::new(Journal::open_in_memory().unwrap());
+    let mut drive = SimulatedDrive::from_fixture(
+        "sim-review",
+        FixtureConfig {
+            faults: vec![ScriptedFault {
+                lba: rcr_core::Lba(600),
+                fault: FaultKind::MediaRemoved { on_attempt: 1 },
+            }],
+            ..FixtureConfig::default()
+        },
+    );
+    let req = RipRequest::default_secure_flac(dir.path().join("archive"));
+    let out = svc
+        .run_rip(&mut drive, &req, &ExtractionControl::default(), None)
+        .unwrap();
+
+    let [first, second] = out.manifest.tracks.as_slice() else {
+        panic!("expected both tracks in the manifest");
+    };
+    assert_eq!(first.extraction.result, ExtractionResult::SecureLocal);
+    assert_eq!(first.artifacts.len(), 1);
+    assert_eq!(second.extraction.result, ExtractionResult::Interrupted);
+    assert!(second.artifacts.is_empty());
+    assert!(!out.manifest.complete);
+    let jobs = svc.journal().list_jobs().unwrap();
+    assert_eq!(jobs[0].phase, JobPhase::Interrupted);
 }

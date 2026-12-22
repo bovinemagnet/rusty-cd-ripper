@@ -5,7 +5,7 @@
 //! The `CDROM_TOC` parser and `RAW_READ_INFO` builder are compiled and tested on all platforms.
 
 use rcr_core::{
-    AudioFlags, DriveError, Lba, RawToc, RawTocTrack, TrackKind, TrackNumber, TriState,
+    AudioFlags, DriveError, Lba, RawToc, RawTocTrack, ReadRequest, TrackKind, TrackNumber, TriState,
 };
 
 pub const IOCTL_CDROM_READ_TOC: u32 = 0x0002_4000;
@@ -93,6 +93,29 @@ impl WinRawReadInfo {
             sector_count,
             track_mode: CDROM_TRACK_MODE_CDDA,
         })
+    }
+}
+
+/// Map a failed `IOCTL_CDROM_RAW_READ` to the domain error that decides whether reads continue (FR-01).
+/// Codes: <https://learn.microsoft.com/en-us/windows/win32/debug/system-error-codes>.
+/// Not yet confirmed by unplugging a physical Windows drive.
+pub fn map_win32_read_error(err: u32, req: &ReadRequest) -> DriveError {
+    match err {
+        // ERROR_NOT_READY, ERROR_NO_MEDIA_IN_DRIVE
+        21 | 1112 => DriveError::NoMedia,
+        // ERROR_DEV_NOT_EXIST, ERROR_DEVICE_NOT_CONNECTED
+        55 | 1167 => DriveError::Disconnected,
+        // ERROR_MEDIA_CHANGED
+        1110 => DriveError::MediaChanged {
+            expected: req.expected_generation,
+            actual: req.expected_generation + 1,
+        },
+        // ERROR_CRC, ERROR_IO_DEVICE
+        23 | 1117 => DriveError::Uncorrectable {
+            lba: req.start_lba.0,
+            detail: format!("Win32 CRC/I/O error {err}"),
+        },
+        _ => DriveError::Fatal(format!("IOCTL_CDROM_RAW_READ failed (Win32 error {err})")),
     }
 }
 
@@ -194,7 +217,7 @@ pub mod win32 {
     use crate::platform::{DiscoveredDrive, unqualified_physical_profile};
     use rcr_core::{
         BYTES_PER_SECTOR, C2Availability, DiscLayout, DiscSnapshot, Drive, DriveProfile,
-        GuardAvailability, IoProvenance, Observation, ObservationStatus, ReadRequest, Transport,
+        GuardAvailability, IoProvenance, Observation, ObservationStatus, Transport,
     };
     use std::ffi::c_void;
     use std::time::Instant;
@@ -416,6 +439,7 @@ pub mod win32 {
                 let err = unsafe { GetLastError() };
                 return match err {
                     21 | 1112 => Err(DriveError::NoMedia),
+                    55 | 1167 => Err(DriveError::Disconnected),
                     5 => Err(DriveError::PermissionDenied(format!("Win32 error {err}"))),
                     _ => Err(DriveError::Fatal(format!(
                         "IOCTL_CDROM_READ_TOC failed (Win32 error {err})"
@@ -501,20 +525,7 @@ pub mod win32 {
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if ok == 0 {
                 let err = unsafe { GetLastError() };
-                return match err {
-                    21 | 1112 => Err(DriveError::NoMedia),
-                    1110 => Err(DriveError::MediaChanged {
-                        expected: req.expected_generation,
-                        actual: self.media_generation + 1,
-                    }),
-                    23 | 1117 => Err(DriveError::Uncorrectable {
-                        lba: req.start_lba.0,
-                        detail: format!("Win32 CRC/I/O error {err}"),
-                    }),
-                    _ => Err(DriveError::Fatal(format!(
-                        "IOCTL_CDROM_RAW_READ failed (Win32 error {err})"
-                    ))),
-                };
+                return Err(map_win32_read_error(err, &req));
             }
             if returned as usize != expected {
                 return Err(DriveError::ShortTransfer {
@@ -570,6 +581,41 @@ pub mod win32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unplugged_or_empty_windows_drive_stops_reads_but_bad_sectors_do_not() {
+        let req = ReadRequest {
+            request_id: 1,
+            start_lba: Lba(100),
+            sector_count: 1,
+            expected_generation: 3,
+            deadline_ms: 10_000,
+            flags: rcr_core::ReadFlags::default(),
+        };
+        for err in [55, 1167] {
+            assert_eq!(map_win32_read_error(err, &req), DriveError::Disconnected);
+        }
+        for err in [21, 1112] {
+            assert_eq!(map_win32_read_error(err, &req), DriveError::NoMedia);
+        }
+        assert_eq!(
+            map_win32_read_error(1110, &req),
+            DriveError::MediaChanged {
+                expected: 3,
+                actual: 4
+            }
+        );
+        for err in [23, 1117] {
+            assert!(matches!(
+                map_win32_read_error(err, &req),
+                DriveError::Uncorrectable { lba: 100, .. }
+            ));
+        }
+        assert!(matches!(
+            map_win32_read_error(9999, &req),
+            DriveError::Fatal(_)
+        ));
+    }
 
     #[test]
     fn windows_raw_read_info_uses_2048_byte_disk_offset() {
