@@ -319,7 +319,8 @@ impl Drive for UnqualifiedSystemDrive {
     }
 }
 
-#[cfg(test)]
+// Sysfs names contain colons, which Windows cannot represent as files.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
