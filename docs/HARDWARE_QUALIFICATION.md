@@ -36,6 +36,28 @@ Per the PRD (§7 Stop Conditions and §2 Release Boundaries), **compilation alon
 - Corrupted, swapped-channel, truncated, or wrong-sample-rate files **never** pass lossless validation (`verify_lossless_against_source`).
 - Physical system drives discovered without calibration start **unqualified** and visibly downgrade confidence.
 
+## Interruption and Accessibility — 23 December 2026
+
+Removing the disc during burst, pass A, pass B, recovery or cache eviction now stops
+reads immediately and records the track as interrupted, exactly as a disconnect does.
+Completed tracks are kept (FR-01, ADR-04 §5). Previously an empty tray was treated as a
+run of bad sectors: nothing was published, but every remaining sector was retried.
+Win32 errors 55 and 1167 now report a disconnected drive. This is tested with the
+simulator and synthetic error codes only; no drive has been unplugged on Windows.
+
+The desktop exposes names for its controls, and names, results and states for track rows,
+review totals and the status line, through GPUI's accessibility tree on every platform.
+An automated test reads that tree on each screen. Remaining accessibility gaps:
+
+- No screen reader (VoiceOver, Narrator or Orca) has been tried with the application.
+- Buttons are not individual keyboard focus stops. Shortcuts cover lookup, selection,
+  title and artist editing, mode, formats, extraction, cancellation and navigation.
+- Some explanatory text, listening advice and diagnostics are visible but not exposed.
+
+Two behaviours differ from the architecture. Command deadlines are enforced by the
+operating system interface on Linux only. A failed track keeps a diagnostic JSON
+snapshot under the configured quota, not its PCM spool, so a retry reads it again.
+
 ## Implementation Hardening Qualification — 19 December 2026
 
 On the macOS host above, explicit release-mode synthetic resource tests passed:
