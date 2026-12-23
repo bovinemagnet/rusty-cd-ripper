@@ -1,8 +1,8 @@
 use crate::archive_export::ArchiveExportState;
 use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMode};
 use gpui::{
-    Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Role, SharedString, Window,
-    div, img, prelude::*, px, rgb,
+    Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Role, SharedString,
+    Subscription, Window, div, img, prelude::*, px, rgb,
 };
 use rcr_app::{Journal, RipService};
 use rcr_core::{Drive, ExtractionMode, JobEvent};
@@ -18,7 +18,17 @@ use std::time::Duration;
 trait ButtonText: StatefulInteractiveElement + ParentElement + Sized {
     fn button_text(self, text: impl Into<SharedString>) -> Self {
         let text = text.into();
-        self.role(Role::Button).aria_label(text.clone()).child(text)
+        self.role(Role::Button)
+            .aria_label(text.clone())
+            .tab_stop_button()
+            .child(text)
+    }
+
+    /// Reachable with Tab, and marked while the keyboard is in use. The colours
+    /// contrast with both themes, and no size changes, so nothing moves.
+    fn tab_stop_button(self) -> Self {
+        self.tab_index(0)
+            .focus_visible(|style| style.bg(rgb(0xB45309)).text_color(rgb(0xFFFFFF)))
     }
 }
 
@@ -29,6 +39,7 @@ impl<E: StatefulInteractiveElement + ParentElement> ButtonText for E {}
 pub struct RustyCdRipperView {
     pub controller: DesktopController,
     focus_handle: FocusHandle,
+    focus_lost: Option<Subscription>,
 }
 
 impl RustyCdRipperView {
@@ -36,6 +47,7 @@ impl RustyCdRipperView {
         Self {
             controller,
             focus_handle: cx.focus_handle(),
+            focus_lost: None,
         }
     }
 
@@ -51,11 +63,16 @@ impl RustyCdRipperView {
         }
     }
 
-    fn handle_key_down(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        // When inline-editing a metadata field, route typing, paste, and clear to the edit buffer!
+    /// When inline-editing a metadata field, route typing, paste, and clear to the edit buffer
+    /// before the focused button can treat Enter or Space as a click.
+    fn capture_edit_key(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         if self.controller.active_edit.is_some() {
+            if ev.keystroke.key != "tab" {
+                cx.stop_propagation();
+            }
             match ev.keystroke.key.as_str() {
-                "enter" => {
+                // Tab saves too, then carries on to move the focus.
+                "enter" | "tab" => {
                     self.controller.commit_inline_edit();
                     if let Some(q) = self.controller.pending_search_query.take() {
                         self.start_background_search(q, cx);
@@ -103,23 +120,28 @@ impl RustyCdRipperView {
                     }
                 }
             }
-            return;
         }
+    }
 
+    fn handle_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A focused button handles its own Enter and Space.
+        let on_track_table = self.focus_handle.is_focused(window);
         match ev.keystroke.key.as_str() {
             "up" => {
+                window.focus(&self.focus_handle, cx);
                 self.controller.move_focus_up();
                 cx.notify();
             }
             "down" => {
+                window.focus(&self.focus_handle, cx);
                 self.controller.move_focus_down();
                 cx.notify();
             }
-            "space" => {
+            "space" if on_track_table => {
                 self.controller.toggle_focused_selection();
                 cx.notify();
             }
-            "enter" => {
+            "enter" if on_track_table => {
                 if self.controller.screen == AppScreen::FirstRun {
                     let online = !self.controller.offline_mode;
                     self.controller.acknowledge_first_run(online);
@@ -195,10 +217,12 @@ impl RustyCdRipperView {
                     cx.notify();
                 }
             }
-            "tab" => {
+            "tab" if ev.keystroke.modifiers.control => {
                 self.controller.cycle_screen();
                 cx.notify();
             }
+            "tab" if ev.keystroke.modifiers.shift => window.focus_prev(cx),
+            "tab" => window.focus_next(cx),
             _ => {}
         }
     }
@@ -2054,7 +2078,13 @@ impl Focusable for RustyCdRipperView {
 }
 
 impl Render for RustyCdRipperView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Shortcuts are heard from the root, so return there when a focused button disappears.
+        if self.focus_lost.is_none() {
+            self.focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| {
+                window.focus(&this.focus_handle, cx);
+            }));
+        }
         let (bg, surface, btn_bg, border, fg, accent, muted) = self.palette();
         let qualified = self
             .controller
@@ -2310,7 +2340,7 @@ impl Render for RustyCdRipperView {
                     )
                     .child(
                         div()
-                            .id("btn-theme")
+                            .id("btn-theme").debug_selector(|| "theme".into())
                             .cursor_pointer()
                             .px_2()
                             .py_1()
@@ -2912,7 +2942,7 @@ impl Render for RustyCdRipperView {
                             ),
                     )
                     .child(div().text_color(rgb(muted)).child(
-                        "Keys: ↑/↓ focus, Space select, Enter expand, Cmd+R rip, Cmd+Z undo",
+                        "Keys: Tab buttons, ↑/↓ tracks, Space select, Enter expand, 1–4 screens, Cmd+R rip, Cmd+Z undo",
                     ));
 
                 if let Some(banner) = edit_banner {
@@ -3072,7 +3102,11 @@ impl Render for RustyCdRipperView {
                                         .aria_description(row_details)
                                         .aria_selected(row.selected)
                                         .aria_expanded(row.expanded)
-                                        .when(is_focused, |row| row.aria_active_descendant())
+                                        .when(
+                                            is_focused && self.focus_handle.is_focused(window),
+                                            |row| row.aria_active_descendant(),
+                                        )
+                                        .tab_stop_button()
                                         .flex_1()
                                         .flex()
                                         .items_center()
@@ -3271,6 +3305,12 @@ impl Render for RustyCdRipperView {
             .role(Role::Application)
             .aria_label("Rusty CD Ripper")
             .track_focus(&self.focus_handle)
+            // Mouse clicks leave Space and Enter with the track table, not the clicked button.
+            .capture_any_mouse_down(cx.listener(|this, _, window, cx| {
+                window.focus(&this.focus_handle, cx);
+                window.prevent_default();
+            }))
+            .capture_key_down(cx.listener(Self::capture_edit_key))
             .on_key_down(cx.listener(Self::handle_key_down))
             .size_full()
             .text_size(px(scaled_font_px))
