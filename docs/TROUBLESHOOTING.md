@@ -32,13 +32,13 @@ rename support from the destination filesystem.
 - **macOS**: Raw optical devices (`/dev/rdiskN`) are owned by the logged-in console user (`operator` group) when an audio CD is mounted. If access is denied, ensure no other disc ripper holds an exclusive lock on the drive.
 
 ## Clearing Metadata Cache or Session History Without Deleting Audio
-- **Desktop**: Use **Clear Metadata Cache (Keep Audio)** on the **Setup** screen, or **Clear History (Keep Audio)** on the **History** screen.
-- **CLI**: Run `rcr clear-cache --cache-db <PATH>` or `rcr clear-history --db <PATH>`. Neither command modifies archived audio files.
+- **Desktop**: Use **Clear Metadata Cache (Keep Audio)** on the **Setup** screen, or **Clear History (Keep Archived Files)** on the **History** screen.
+- **CLI**: Run `rcr clear-cache --cache-db <PATH>` or `rcr clear-history --db <PATH>`. Neither modifies archived audio files. Clearing history also deletes audio kept for a retry (see below).
 
 ## A Track Was Read but Could Not Be Saved
-- If saving fails or is cancelled after a track has been read (for example, because the disk is full), its audio is kept. Fix the problem, then resume the job: the disc is checked, the kept audio is compared with its recorded SHA-256, and the track is saved without being read again. The manifest carries a warning that says so.
-- Kept audio is in a folder beside the journal, named after it with the extension `failed-tracks`. It is limited to 512 MiB, and the oldest is removed first. It is deleted once the track is saved, or when session history is cleared.
-- A track with unresolved sectors keeps a report but no audio, and a retry reads the whole track. Nothing is kept if the application is killed, or if the session has no journal file.
+- If saving fails, is cancelled or is cut short because the application crashes or is force-quit after a track has been read, its audio is kept. Fix the problem, then resume the job: the disc is checked, the kept audio is compared with its recorded SHA-256, and the track is saved without being read again. The manifest carries a warning that says so.
+- Kept audio is in a folder beside the journal, named after it with the extension `failed-tracks`. It is limited to 512 MiB, and the oldest is removed first. The track being saved may briefly take it over that limit; if the folder is already over it, that track is kept only if saving fails, not if the application is killed. It is deleted once the track is saved, or when session history is cleared.
+- A track with unresolved sectors keeps a report but no audio, and a retry reads the whole track. A track that was still being read when the application stopped is also read again from the start. Nothing is kept if the session has no journal file.
 
 ## Resume Settings Changed or Legacy Session
 - Resume freezes the original track selection, metadata, output formats and roots, naming, extraction policy, and drive correction/capabilities. Restore those settings before retrying. Desktop History restores the saved request automatically; changing extraction settings requires a new job.

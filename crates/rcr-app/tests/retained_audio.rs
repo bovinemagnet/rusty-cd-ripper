@@ -1,4 +1,7 @@
 //! Audio kept when a track was read but its files could not be saved (ADR-08 §5).
+//!
+//! The kill tests run this test binary again and end that process part-way through a rip, so
+//! that nothing gets the chance to clean up.
 use rcr_app::{AppError, FailPoint, Journal, RipOutcome, RipRequest, RipService};
 use rcr_core::{
     DiscSnapshot, Drive, DriveError, DriveProfile, EventKind, ExtractionMode, ExtractionResult,
@@ -140,25 +143,241 @@ fn assert_not_read_again(mode: ExtractionMode) {
         session.cancel_at(&req, 2, phase);
         assert_eq!(session.kept_audio().len(), 1, "{mode:?} {phase:?}");
 
-        let (out, reads) = session.resume();
-        // Only the check that this is the same disc.
-        assert_eq!(reads, identity_reads, "{mode:?} {phase:?}");
-        // The evidence is that of the original reads, neither lost nor improved.
-        assert_eq!(out.manifest.tracks[1], expected.manifest.tracks[1]);
-        assert!(out.manifest.complete_lossless_archive);
-        assert!(
-            out.manifest
-                .warnings
-                .iter()
-                .any(|w| w.contains("Track 02") && w.contains("not read again")),
-            "{:?}",
-            out.manifest.warnings
+        assert_resumes_without_reading(
+            &session,
+            &expected,
+            identity_reads,
+            &format!("{mode:?} {phase:?}"),
         );
-        for warning in &expected.manifest.warnings {
-            assert!(out.manifest.warnings.contains(warning), "{warning}");
-        }
-        assert!(session.kept_audio().is_empty(), "saved, so no longer kept");
     }
+}
+
+/// Track 2 is saved from its kept audio, with the evidence it would have had anyway.
+fn assert_resumes_without_reading(
+    session: &Session,
+    expected: &RipOutcome,
+    identity_reads: usize,
+    case: &str,
+) {
+    let (out, reads) = session.resume();
+    // Only the check that this is the same disc.
+    assert_eq!(reads, identity_reads, "{case}");
+    // The evidence is that of the original reads, neither lost nor improved.
+    assert_eq!(
+        out.manifest.tracks[1], expected.manifest.tracks[1],
+        "{case}"
+    );
+    assert!(out.manifest.complete_lossless_archive, "{case}");
+    assert!(
+        out.manifest
+            .warnings
+            .iter()
+            .any(|w| w.contains("Track 02") && w.contains("not read again")),
+        "{case}: {:?}",
+        out.manifest.warnings
+    );
+    for warning in &expected.manifest.warnings {
+        assert!(out.manifest.warnings.contains(warning), "{case}: {warning}");
+    }
+    assert!(
+        session.kept_audio().is_empty(),
+        "{case}: saved, so no longer kept"
+    );
+}
+
+const KILLED_SESSION: &str = "RCR_TEST_KILLED_SESSION";
+const KILLED_MODE: &str = "RCR_TEST_KILLED_MODE";
+const KILLED_PHASE: &str = "RCR_TEST_KILLED_PHASE";
+const KILLED_EXIT: i32 = 86;
+
+/// In a process started by [`kill_at`], rip until track 2 reaches the phase, then end the
+/// process without unwinding. Does nothing in an ordinary test process.
+fn rip_until_killed() {
+    let Some(dir) = std::env::var_os(KILLED_SESSION).map(PathBuf::from) else {
+        return;
+    };
+    let phase = std::env::var(KILLED_PHASE).unwrap();
+    let svc = RipService::new(Journal::open(dir.join("rcr.sqlite")).unwrap());
+    let mut req = RipRequest::default_secure_flac(dir.join("archive"));
+    if std::env::var(KILLED_MODE).unwrap() == format!("{:?}", ExtractionMode::TestAndCopy) {
+        req.mode = ExtractionMode::TestAndCopy;
+    }
+    let mut kill = |ev: &rcr_core::JobEvent| {
+        let reached = match ev.kind {
+            EventKind::Progress { phase: p, .. } => p,
+            // Reading is announced before the first read.
+            EventKind::TrackPhaseChanged { phase: p } if p != JobPhase::Reading => p,
+            _ => return,
+        };
+        if ev.track == TrackNumber::new(2).ok() && format!("{reached:?}") == phase {
+            std::process::exit(KILLED_EXIT);
+        }
+    };
+    let mut drive = SimulatedDrive::from_fixture("sim-retained", recovered_fixture());
+    let result = svc.run_rip(
+        &mut drive,
+        &req,
+        &ExtractionControl::default(),
+        Some(&mut kill),
+    );
+    panic!(
+        "{phase} was never reached: {:?}",
+        result.map(|o| o.manifest)
+    );
+}
+
+/// Run `test` again in a new process, which ends when track 2 reaches `phase`.
+fn kill_at(session: &Session, test: &str, mode: ExtractionMode, phase: JobPhase, scratch: &Path) {
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", test, "--nocapture"])
+        .env(KILLED_SESSION, session.dir.path())
+        .env(KILLED_MODE, format!("{mode:?}"))
+        .env(KILLED_PHASE, format!("{phase:?}"))
+        // The killed process leaves its scratch files behind.
+        .env("TMPDIR", scratch)
+        .env("TMP", scratch)
+        .env("TEMP", scratch)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(KILLED_EXIT),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn a_track_being_saved_when_the_process_is_killed_is_not_read_again() {
+    rip_until_killed();
+    let test = "a_track_being_saved_when_the_process_is_killed_is_not_read_again";
+    for mode in [ExtractionMode::Secure, ExtractionMode::TestAndCopy] {
+        let (expected, identity_reads) = uninterrupted(&recovered_fixture(), mode);
+        for phase in [
+            JobPhase::Encoding,
+            JobPhase::Validating,
+            JobPhase::Publishing,
+        ] {
+            let session = Session::new(recovered_fixture());
+            let scratch = tempfile::tempdir().unwrap();
+            kill_at(&session, test, mode, phase, scratch.path());
+            let case = format!("{mode:?} {phase:?}");
+            assert_eq!(session.kept_audio().len(), 1, "{case}");
+            assert_resumes_without_reading(&session, &expected, identity_reads, &case);
+        }
+    }
+}
+
+#[test]
+fn audio_is_kept_when_scratch_files_are_on_another_volume() {
+    rip_until_killed();
+    let test = "audio_is_kept_when_scratch_files_are_on_another_volume";
+    let mode = ExtractionMode::Secure;
+    let (expected, identity_reads) = uninterrupted(&recovered_fixture(), mode);
+    // Which of these is another volume depends on the machine.
+    for parent in [env!("CARGO_TARGET_TMPDIR"), "/dev/shm"].map(Path::new) {
+        if !parent.is_dir() {
+            continue;
+        }
+        let session = Session::new(recovered_fixture());
+        let scratch = tempfile::tempdir_in(parent).unwrap();
+        kill_at(&session, test, mode, JobPhase::Encoding, scratch.path());
+        let case = parent.display().to_string();
+        assert_eq!(session.kept_audio().len(), 1, "{case}");
+        assert_resumes_without_reading(&session, &expected, identity_reads, &case);
+    }
+}
+
+#[test]
+fn a_track_being_read_when_the_process_is_killed_is_read_from_the_start() {
+    rip_until_killed();
+    let test = "a_track_being_read_when_the_process_is_killed_is_read_from_the_start";
+    let mode = ExtractionMode::Secure;
+    let (expected, identity_reads) = uninterrupted(&recovered_fixture(), mode);
+    let session = Session::new(recovered_fixture());
+    let scratch = tempfile::tempdir().unwrap();
+    kill_at(&session, test, mode, JobPhase::Reading, scratch.path());
+    assert!(session.kept_audio().is_empty());
+
+    let (out, reads) = session.resume();
+    assert!(reads > identity_reads);
+    assert_eq!(out.manifest.tracks[1], expected.manifest.tracks[1]);
+}
+
+/// Rip without a failure, calling `encoding` when each track is about to be encoded.
+fn rip_observing(session: &Session, req: &RipRequest, encoding: &mut dyn FnMut()) {
+    let mut observe = |ev: &rcr_core::JobEvent| {
+        if matches!(
+            ev.kind,
+            EventKind::TrackPhaseChanged {
+                phase: JobPhase::Encoding
+            }
+        ) {
+            encoding();
+        }
+    };
+    let mut drive = SimulatedDrive::from_fixture("sim-retained", session.fixture.clone());
+    let out = session
+        .svc
+        .run_rip(
+            &mut drive,
+            req,
+            &ExtractionControl::default(),
+            Some(&mut observe),
+        )
+        .unwrap();
+    assert!(out.manifest.complete_lossless_archive);
+}
+
+#[test]
+fn losing_the_kept_audio_while_saving_does_not_affect_the_rip() {
+    // Another job making room, or cleared history.
+    let session = Session::new(FixtureConfig::default());
+    let mut removed = 0;
+    rip_observing(&session, &session.request(), &mut || {
+        for kept in session.kept_audio() {
+            std::fs::remove_file(kept).unwrap();
+            removed += 1;
+        }
+    });
+    assert_eq!(removed, 2);
+}
+
+#[test]
+fn a_track_being_saved_never_evicts_a_failed_one() {
+    let kept_dir = tempfile::tempdir().unwrap();
+    let failed = Session::new(FixtureConfig::default());
+    let mut req = failed.request();
+    req.failed_spool_dir = Some(kept_dir.path().into());
+    req.failed_spool_quota_bytes = 450 * 2352 + 4096;
+    failed.cancel_at(&req, 1, JobPhase::Encoding);
+    let kept = files_in(kept_dir.path(), "pcm");
+    assert_eq!(kept.len(), 1);
+
+    let session = Session::new(FixtureConfig::default());
+    let mut while_saving = Vec::new();
+    req.archive_root = session.request().archive_root;
+    rip_observing(&session, &req, &mut || {
+        while_saving.push(files_in(kept_dir.path(), "pcm").len());
+    });
+    // Both are there, although the limit has room for only one.
+    assert_eq!(while_saving[0], 2);
+    assert_eq!(files_in(kept_dir.path(), "pcm"), kept);
+}
+
+#[test]
+fn resuming_removes_what_a_killed_process_left_for_a_saved_track() {
+    let session = Session::new(FixtureConfig::default());
+    rip_observing(&session, &session.request(), &mut || {});
+    let job = session.svc.journal().list_jobs().unwrap().remove(0);
+    let kept = session.dir.path().join("rcr.failed-tracks");
+    std::fs::create_dir_all(&kept).unwrap();
+    for kind in ["pcm", "json", "partial"] {
+        let name = format!("{}-track-02.accepted.{kind}", job.job_id);
+        std::fs::write(kept.join(name), "left").unwrap();
+    }
+    session.resume();
+    assert_eq!(std::fs::read_dir(&kept).unwrap().count(), 0);
 }
 
 #[test]

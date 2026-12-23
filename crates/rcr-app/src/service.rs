@@ -846,6 +846,7 @@ impl RipService {
                         ),
                         artifacts: reconciled_archive_artifacts,
                     });
+                    retained.remove(track_num);
                     album_sectors_done += track.sector_count();
                     ctdb_all_tracks_fed = false; // Resumed track not freshly streamed in this run
                     continue;

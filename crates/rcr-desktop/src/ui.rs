@@ -1971,7 +1971,7 @@ impl RustyCdRipperView {
                             .bg(rgb(btn_bg))
                             .border_1()
                             .border_color(rgb(border))
-                            .button_text("Clear History (Keep Audio)")
+                            .button_text("Clear History (Keep Archived Files)")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let _ = this.controller.clear_history_keep_audio();
                                 cx.notify();
