@@ -11,8 +11,8 @@ use rcr_core::{
     musicbrainz_disc_id, plan_album_paths,
 };
 use rcr_drive::{
-    DiscoveredDrive, ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
-    open_system_drive, run_readonly_drive_probe,
+    DiscoveredDrive, DriveQualificationReport, ExtractionControl, FixtureConfig, QualifyError,
+    SimulatedDrive, discover_system_drives, open_system_drive, run_readonly_drive_probe,
 };
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -193,6 +193,8 @@ pub struct DesktopController {
 
     pub is_ripping: bool,
     pub is_paused: bool,
+    /// Cancels the drive test that is running, if any.
+    drive_test: Option<ExtractionControl>,
     pub control: ExtractionControl,
     pub active_phase_label: String,
     pub album_progress_pct: u8,
@@ -220,6 +222,9 @@ impl Drop for DesktopController {
     fn drop(&mut self) {
         self.export_control.cancel.store(true, Ordering::SeqCst);
         self.image_control.cancel.store(true, Ordering::SeqCst);
+        if let Some(control) = &self.drive_test {
+            control.cancel.store(true, Ordering::SeqCst);
+        }
     }
 }
 
@@ -266,6 +271,7 @@ impl DesktopController {
             focused_row: 0,
             is_ripping: false,
             is_paused: false,
+            drive_test: None,
             control: ExtractionControl::default(),
             active_phase_label: "Idle".into(),
             album_progress_pct: 0,
@@ -526,7 +532,69 @@ impl DesktopController {
     }
 
     pub fn can_rip(&self) -> bool {
-        !self.is_ripping && !self.is_exporting() && self.track_rows.iter().any(|row| row.selected)
+        !self.drive_in_use()
+            && !self.is_exporting()
+            && self.track_rows.iter().any(|row| row.selected)
+    }
+
+    pub fn is_testing_drive(&self) -> bool {
+        self.drive_test.is_some()
+    }
+
+    pub fn drive_in_use(&self) -> bool {
+        self.is_ripping || self.is_testing_drive()
+    }
+
+    /// Claim the active drive for a test of how it reads (FR-03, ADR-03).
+    pub fn begin_drive_test(&mut self) -> Option<(Box<dyn Drive>, ExtractionControl)> {
+        if self.drive_in_use() {
+            return None;
+        }
+        match self.open_active_drive() {
+            Ok(drive) => {
+                let control = ExtractionControl::default();
+                self.drive_test = Some(control.clone());
+                self.status_banner = format!(
+                    "Testing how {} reads. This takes a minute or more...",
+                    self.active_drive_id
+                );
+                Some((drive, control))
+            }
+            Err(e) => {
+                self.status_banner = format!("Drive open failed: {e}");
+                None
+            }
+        }
+    }
+
+    pub fn finish_drive_test(&mut self, result: Result<DriveQualificationReport, QualifyError>) {
+        self.drive_test = None;
+        let report = match result {
+            Ok(report) => report,
+            Err(e) => {
+                self.status_banner = format!("Drive test: {e}. Saved results are unchanged");
+                return;
+            }
+        };
+        let mut profile = report.updated_profile;
+        // The offset may have been declared while the test was running.
+        if let Some(active) = &self.active_profile
+            && active.key == profile.key
+        {
+            profile.offset = active.offset.clone();
+        }
+        self.last_probe_notes = report.notes;
+        self.status_banner = match self.service.journal().upsert_drive_profile(&profile) {
+            Ok(()) => format!(
+                "Drive test complete for {} (CacheClearing={}, Alignment={}, SecureQualified={})",
+                report.drive_id,
+                report.cache_eviction_proven,
+                report.accurate_stream_proven,
+                profile.qualified_for_secure()
+            ),
+            Err(e) => format!("Could not save the drive test: {e}"),
+        };
+        self.active_profile = Some(profile);
     }
 
     pub fn is_exporting(&self) -> bool {
@@ -890,7 +958,7 @@ impl DesktopController {
     }
 
     pub fn cycle_drive(&mut self) {
-        if self.available_drives.is_empty() || self.is_ripping {
+        if self.available_drives.is_empty() || self.drive_in_use() {
             return;
         }
         let idx = self
@@ -1074,8 +1142,19 @@ impl DesktopController {
             self.cancel_archive_export();
             return;
         }
+        if self.is_testing_drive() {
+            self.cancel_drive_test();
+            return;
+        }
         self.control.cancel.store(true, Ordering::SeqCst);
         self.status_banner = "Cancellation requested — waiting for active device command".into();
+    }
+
+    pub fn cancel_drive_test(&mut self) {
+        if let Some(control) = &self.drive_test {
+            control.cancel.store(true, Ordering::SeqCst);
+            self.status_banner = "Cancelling the drive test...".into();
+        }
     }
 
     pub fn toggle_pause(&mut self) {
@@ -1860,7 +1939,7 @@ impl DesktopController {
     }
 
     pub fn can_eject(&self) -> bool {
-        !self.is_ripping && !self.service.locks().is_locked(&self.active_drive_id)
+        !self.drive_in_use() && !self.service.locks().is_locked(&self.active_drive_id)
     }
 
     pub fn output_preview_paths(&self) -> Vec<String> {

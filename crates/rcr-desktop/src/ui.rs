@@ -250,7 +250,7 @@ impl RustyCdRipperView {
                 cx.notify();
             }
             "escape" => {
-                if self.controller.is_ripping || self.controller.is_exporting() {
+                if self.controller.drive_in_use() || self.controller.is_exporting() {
                     self.controller.request_cancel();
                     cx.notify();
                 }
@@ -624,7 +624,7 @@ impl RustyCdRipperView {
         // PRD §3: Prevent app-initiated ejection while reading!
         if !self.controller.can_eject() {
             self.controller.status_banner =
-                "Cannot eject drive while extraction is in progress".into();
+                "Cannot eject drive while extraction or a drive test is in progress".into();
             cx.notify();
             return;
         }
@@ -658,7 +658,11 @@ impl RustyCdRipperView {
 
     fn start_background_rip(&mut self, cx: &mut Context<Self>) {
         if !self.controller.can_rip() {
-            if !self.controller.is_ripping && !self.controller.is_exporting() {
+            if self.controller.is_testing_drive() {
+                self.controller.status_banner =
+                    "Wait for the drive test to finish, or cancel it, before ripping".into();
+                cx.notify();
+            } else if !self.controller.is_ripping && !self.controller.is_exporting() {
                 self.controller.status_banner = "Select at least one track to rip".into();
                 cx.notify();
             }
@@ -763,7 +767,7 @@ impl RustyCdRipperView {
     }
 
     fn start_background_probe(&mut self, cx: &mut Context<Self>) {
-        if self.controller.is_ripping {
+        if self.controller.drive_in_use() {
             return;
         }
         let drv = match self.controller.open_active_drive() {
@@ -801,8 +805,27 @@ impl RustyCdRipperView {
         .detach();
     }
 
+    fn start_background_drive_test(&mut self, cx: &mut Context<Self>) {
+        let started = self.controller.begin_drive_test();
+        cx.notify();
+        let Some((mut drive, control)) = started else {
+            return;
+        };
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { rcr_drive::qualify_drive_behaviour(drive.as_mut(), &control) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                view.controller.finish_drive_test(result);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn start_background_refresh_drives(&mut self, cx: &mut Context<Self>) {
-        if self.controller.is_ripping {
+        if self.controller.drive_in_use() {
             return;
         }
         let current_id = self.controller.active_drive_id.clone();
@@ -870,7 +893,7 @@ impl RustyCdRipperView {
     }
 
     fn start_background_cycle_drive(&mut self, cx: &mut Context<Self>) {
-        if self.controller.available_drives.is_empty() || self.controller.is_ripping {
+        if self.controller.available_drives.is_empty() || self.controller.drive_in_use() {
             return;
         }
         let idx = self
@@ -939,7 +962,7 @@ impl RustyCdRipperView {
     }
 
     fn start_background_cdtext(&mut self, cx: &mut Context<Self>) {
-        if self.controller.is_ripping {
+        if self.controller.drive_in_use() {
             return;
         }
         let drv = match self.controller.open_active_drive() {
@@ -1454,6 +1477,22 @@ impl RustyCdRipperView {
                                     .button_text("Run Guided Read-Only Check")
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_background_probe(cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-first-run-drive-test")
+                                    .debug_selector(|| "drive-test".into())
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(btn_bg))
+                                    .border_1()
+                                    .border_color(rgb(border))
+                                    .button_text("Test Drive for Secure Mode")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_background_drive_test(cx);
                                     })),
                             )
                             .child(
@@ -2461,6 +2500,14 @@ impl Render for RustyCdRipperView {
                             .button_text("Cancel Export")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.controller.cancel_archive_export();
+                                cx.notify();
+                            })))
+                    } else if self.controller.is_testing_drive() {
+                        div().child(div().id("btn-cancel-drive-test").debug_selector(|| "cancel-drive-test".into()).cursor_pointer()
+                            .px_3().py_1().rounded_md().bg(rgb(0x7F1D1D)).text_color(rgb(0xFFFFFF))
+                            .button_text("Cancel Drive Test")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.controller.cancel_drive_test();
                                 cx.notify();
                             })))
                     } else if self.controller.is_ripping {

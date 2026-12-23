@@ -13,8 +13,8 @@ use rcr_core::{
     to_mymediascanner_export,
 };
 use rcr_drive::{
-    ExtractionControl, FixtureConfig, SimulatedDrive, discover_system_drives,
-    run_readonly_drive_probe,
+    ExtractionControl, FixtureConfig, QualifyError, SimulatedDrive, discover_system_drives,
+    qualify_drive_behaviour, run_readonly_drive_probe,
 };
 use rcr_providers::{
     DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError, ProviderCache,
@@ -193,6 +193,13 @@ enum Commands {
         drive: String,
         #[arg(long)]
         fixture: Option<PathBuf>,
+        /// Also test cache clearing and audio alignment for Secure mode. Takes a minute or more
+        /// and needs a clean audio CD of at least 7 minutes.
+        #[arg(long)]
+        qualify: bool,
+        /// Save the test result in this drive's profile.
+        #[arg(long, requires = "qualify")]
+        db: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },
@@ -204,8 +211,13 @@ enum Commands {
         fixture: Option<PathBuf>,
         #[arg(long, allow_hyphen_values = true)]
         offset: Option<i32>,
+        /// The disc's first track, ripped on another drive with its offset corrected.
         #[arg(long)]
         reference_pcm: Option<PathBuf>,
+        /// Confirm that the reference was not ripped on this drive. Needed when it matches with
+        /// no offset, because this drive's own uncorrected rip would match in the same way.
+        #[arg(long, requires = "reference_pcm")]
+        reference_is_independent: bool,
         #[arg(long, value_enum, default_value = "manual")]
         source: OffsetSourceArg,
         #[arg(long)]
@@ -544,6 +556,64 @@ fn run(cli: Cli) -> u8 {
         Commands::Probe {
             drive,
             fixture,
+            qualify: true,
+            db,
+            json,
+        } => {
+            let mut drv = match open_drive(&drive, fixture.as_ref()) {
+                Ok(d) => apply_saved_profile_if_present(d, db.as_deref()),
+                Err((code, msg)) => {
+                    eprintln!("error: {msg}");
+                    return code;
+                }
+            };
+            let control = ExtractionControl::default();
+            install_sigint_cancel_hook(&control);
+            eprintln!("Testing how the drive reads. This takes a minute or more...");
+            let report = match qualify_drive_behaviour(drv.as_mut(), &control) {
+                Ok(report) => report,
+                Err(QualifyError::Drive(e)) => return map_drive_error(e),
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return match e {
+                        QualifyError::Cancelled => EXIT_CANCELLED,
+                        _ => EXIT_INCOMPLETE_OR_UNCONFIRMED,
+                    };
+                }
+            };
+            if let Some(db) = db
+                && let Err(e) = Journal::open(&db)
+                    .and_then(|journal| journal.upsert_drive_profile(&report.updated_profile))
+            {
+                eprintln!("error: {e}");
+                return EXIT_IO_FAILURE;
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            } else {
+                println!(
+                    "Drive test {} | CacheClearing={} Alignment={} SecureQualified={}",
+                    report.drive_id,
+                    report.cache_eviction_proven,
+                    report.accurate_stream_proven,
+                    report.qualified_for_secure
+                );
+                for note in &report.notes {
+                    println!("  - {note}");
+                }
+            }
+            if report.cache_eviction_proven && report.accurate_stream_proven {
+                EXIT_OK
+            } else {
+                EXIT_INCOMPLETE_OR_UNCONFIRMED
+            }
+        }
+
+        Commands::Probe {
+            drive,
+            fixture,
+            qualify: false,
+            db: _,
             json,
         } => {
             let mut drv = match open_drive(&drive, fixture.as_ref()) {
@@ -582,6 +652,7 @@ fn run(cli: Cli) -> u8 {
             fixture,
             offset,
             reference_pcm,
+            reference_is_independent,
             source,
             db,
             json,
@@ -593,10 +664,17 @@ fn run(cli: Cli) -> u8 {
                     return code;
                 }
             };
-            let mut profile = drv.profile();
             let src: OffsetSource = source.into();
+            let measured_offset;
 
             if let Some(ref ref_path) = reference_pcm {
+                let recorded = match check_reference_origin(ref_path, &drv.profile().key) {
+                    Ok(recorded) => recorded,
+                    Err(reason) => {
+                        eprintln!("error: {reason}");
+                        return EXIT_INVALID_OR_UNSUPPORTED;
+                    }
+                };
                 let mut ref_frames: Vec<[i16; 2]> = Vec::new();
                 let ext = ref_path
                     .extension()
@@ -658,7 +736,16 @@ fn run(cli: Cli) -> u8 {
                     600,
                 ) {
                     Ok(Some(measured)) => {
-                        profile.offset = measured;
+                        if measured.effective_frames() == 0
+                            && !recorded
+                            && !reference_is_independent
+                        {
+                            eprintln!(
+                                "error: the reference matches with no offset, but so would an uncorrected rip from this drive; if it came from another drive with its offset corrected, add --reference-is-independent"
+                            );
+                            return EXIT_INVALID_OR_UNSUPPORTED;
+                        }
+                        measured_offset = measured;
                     }
                     Ok(None) => {
                         eprintln!(
@@ -680,12 +767,15 @@ fn run(cli: Cli) -> u8 {
                     eprintln!("error: --offset is required unless --reference-pcm is provided");
                     return EXIT_INVALID_OR_UNSUPPORTED;
                 };
-                profile.offset = OffsetCorrection::Known {
+                measured_offset = OffsetCorrection::Known {
                     frames: off,
                     source: src,
                     calibrated_utc: Some(Utc::now()),
                 };
             }
+            // Keep the cache and alignment evidence already saved for this drive.
+            let mut profile = apply_saved_profile_if_present(drv, Some(&db)).profile();
+            profile.offset = measured_offset;
             profile.evidence_date_utc = Some(Utc::now());
             let journal = match Journal::open(&db) {
                 Ok(j) => j,
@@ -1643,11 +1733,11 @@ fn run(cli: Cli) -> u8 {
             offline,
             json,
         } => {
-            let queue = rcr_app::ParallelDriveQueue::new(db);
+            let queue = rcr_app::ParallelDriveQueue::new(db.clone());
             let mut jobs: Vec<(Box<dyn Drive>, RipRequest)> = Vec::new();
             for (idx, drv_id) in drives.iter().enumerate() {
                 let drv = match open_drive(drv_id, None) {
-                    Ok(d) => d,
+                    Ok(d) => apply_saved_profile_if_present(d, db.as_deref()),
                     Err((code, msg)) => {
                         eprintln!("error opening {drv_id}: {msg}");
                         return code;
@@ -1726,6 +1816,35 @@ impl Drive for ProfileOverrideDrive {
     fn read_cdtext(&self) -> Option<rcr_core::CdTextData> {
         self.inner.read_cdtext()
     }
+}
+
+/// Check the rip record beside a reference, if there is one. Returns whether it shows that the
+/// reference came from another drive model with a measured offset.
+fn check_reference_origin(
+    reference: &Path,
+    key: &rcr_core::DriveProfileKey,
+) -> Result<bool, String> {
+    let record = reference.with_file_name("album.rip.json");
+    let Some(manifest) = std::fs::read(record)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<RipManifestV1>(&bytes).ok())
+    else {
+        return Ok(false);
+    };
+    if manifest.drive.vendor == key.vendor && manifest.drive.model == key.model {
+        return Err(
+            "the reference was ripped on the same drive model, so it cannot show this drive's offset"
+                .into(),
+        );
+    }
+    let measured = [OffsetSource::Calibrated, OffsetSource::MeasuredZero];
+    if !measured
+        .iter()
+        .any(|s| s.as_str() == manifest.drive.offset_source)
+    {
+        return Err("the reference was ripped on a drive whose own offset was not measured".into());
+    }
+    Ok(true)
 }
 
 fn apply_saved_profile_if_present(drive: Box<dyn Drive>, db: Option<&Path>) -> Box<dyn Drive> {

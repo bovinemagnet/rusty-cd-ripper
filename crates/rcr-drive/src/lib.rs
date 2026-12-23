@@ -6,6 +6,7 @@ pub mod linux;
 pub mod macos;
 pub mod platform;
 pub mod probe;
+pub mod qualify;
 pub mod simulator;
 pub mod windows;
 
@@ -21,6 +22,7 @@ pub use probe::{
     DriveProbeReport, calibrate_offset_against_reference, plan_cache_eviction_range,
     run_readonly_drive_probe,
 };
+pub use qualify::{DriveQualificationReport, QualifyError, qualify_drive_behaviour};
 pub use simulator::{
     FaultKind, FixtureConfig, GeneratorKind, GuardConfig, ScriptedFault, SimulatedDrive,
 };

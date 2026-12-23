@@ -343,7 +343,7 @@ impl RipService {
         mut on_event: Option<&mut dyn FnMut(&JobEvent)>,
     ) -> Result<RipOutcome, AppError> {
         let profile = drive.profile();
-        // Never overwrite a calibrated/known profile in SQLite with an uncalibrated default profile!
+        // Never overwrite a calibrated/known or tested profile in SQLite with one that proves less!
         let existing_profile = self
             .journal
             .get_drive_profile(&profile.key.canonical_id())
@@ -351,7 +351,10 @@ impl RipService {
             .flatten();
         let should_upsert = match existing_profile {
             None => true,
-            Some(ref saved) => profile.offset.is_known() || !saved.offset.is_known(),
+            Some(ref saved) => {
+                (profile.offset.is_known() || !saved.offset.is_known())
+                    && profile.qualification_gaps().len() <= saved.qualification_gaps().len()
+            }
         };
         if should_upsert {
             self.journal.upsert_drive_profile(&profile)?;

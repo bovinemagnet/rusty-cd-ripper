@@ -35,8 +35,10 @@ Ctrl-C cancellation with exit code `6`.
 cargo run -p rcr-cli -- drives --json
 cargo run -p rcr-cli -- inspect --drive sim:golden --read-cdtext --offline --json
 cargo run -p rcr-cli -- probe --drive sim:golden --json
+# Test cache clearing and alignment for Secure mode (needs a real drive and at least 7 minutes of audio)
+cargo run -p rcr-cli -- probe --drive macos:disk10 --qualify --db ./rcr.sqlite --json
 cargo run -p rcr-cli -- calibrate --drive sim:golden --offset 6 --source manual --db ./rcr.sqlite --json
-cargo run -p rcr-cli -- calibrate --drive sim:golden --reference-pcm ./ref-track1.flac --db ./rcr.sqlite --json
+cargo run -p rcr-cli -- calibrate --drive sim:golden --reference-pcm ./ref-track1.flac --reference-is-independent --db ./rcr.sqlite --json
 cargo run -p rcr-cli -- eject --drive sim:golden --json
 
 # Metadata lookup (exact Disc ID, barcode, or free-text; zero network with --offline)

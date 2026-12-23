@@ -306,3 +306,33 @@ fn removing_the_disc_mid_rip_keeps_completed_tracks_and_records_interruption() {
     let jobs = svc.journal().list_jobs().unwrap();
     assert_eq!(jobs[0].phase, JobPhase::Interrupted);
 }
+
+#[test]
+fn a_rip_never_replaces_tested_evidence_with_an_untested_profile() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut untested = SimulatedDrive::from_fixture(
+        "sim-evidence",
+        FixtureConfig {
+            cache_sectors: 10,
+            accurate_stream: false,
+            offset_unknown: true,
+            ..FixtureConfig::default()
+        },
+    );
+    // The drive has been tested, but its offset is still unknown.
+    let mut tested = rcr_core::Drive::profile(&untested);
+    tested.caps.accurate_stream = rcr_core::CapabilityState::Tested;
+    tested.caps.cache_policy = rcr_core::CachePolicy::EvictionValidated {
+        cache_bound_sectors: 64,
+        margin_sectors: 32,
+    };
+    let svc = RipService::new(Journal::open_in_memory().unwrap());
+    svc.journal().upsert_drive_profile(&tested).unwrap();
+
+    let mut req = RipRequest::default_secure_flac(dir.path().join("archive"));
+    req.mode = rcr_core::ExtractionMode::Burst;
+    svc.run_rip(&mut untested, &req, &ExtractionControl::default(), None)
+        .unwrap();
+    let saved = svc.journal().get_drive_profile(&tested.key.canonical_id());
+    assert_eq!(saved.unwrap().unwrap().caps, tested.caps);
+}

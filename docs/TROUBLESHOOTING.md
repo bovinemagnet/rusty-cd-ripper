@@ -7,7 +7,10 @@ rename support from the destination filesystem.
 
 ## Unqualified Drive / "Repeated, unconfirmed" Result
 - **Why**: Rusty CD Ripper only awards **Secure locally** when accurate stream behaviour, cache policy (non-caching or validated eviction), and signed sample offset are proven with dated evidence. Changing firmware or a USB bridge invalidates previous qualification.
-- **Action**: Run a guided read-only probe, calibrate drive offset against a known pressing, or try a qualified drive.
+- **Action**: Complete both steps below, or try a qualified drive. They can be done in either order.
+  1. **Test the drive.** Insert a clean audio CD with at least 7 minutes of audio, then choose **Test Drive for Secure Mode** on the **Setup** screen or run `rcr probe --drive <ID> --qualify --db <PATH>`. It takes a minute or more and only reads the disc. It measures how much other audio must be read before the drive rereads from the disc, and whether audio stays aligned after a seek. The command exits with `0` if both are proven and `3` if not.
+  2. **Calibrate the offset.** Run `rcr calibrate --drive <ID> --reference-pcm <FILE> --db <PATH>` with a lossless rip of the disc's first track that was made on a different drive with its offset corrected. A rip from the same drive always matches and proves nothing, so a reference with an `album.rip.json` beside it is refused if it came from the same drive model or from a drive with an unmeasured offset. If a reference without that file matches with no offset, the command asks you to confirm its origin with `--reference-is-independent`.
+- **The drive test did not pass**: A scratched or short disc, or a cancelled test, leaves the saved result unchanged. A drive that never shows a faster cached reread, or whose cache holds more than about 4.6 MB, cannot be proven by this test and stays unqualified.
 
 ## Unresolved Edge Samples (Unavailable Lead-In / Lead-Out)
 - **Why**: Your drive's non-zero sample offset requires reading past LBA 0 (negative offset) or past audio lead-out (positive offset), and the drive cannot overread into lead-in/lead-out. Rusty CD Ripper never inserts silent zero-padding.
