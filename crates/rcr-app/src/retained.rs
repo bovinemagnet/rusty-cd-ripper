@@ -5,6 +5,7 @@
 //! without audio: its votes may not be used by another session (ADR-04 §5), so a retry has to
 //! read it from the start.
 use crate::journal::TrackRunRecord;
+use crate::publish::preflight_capacity_for_paths;
 use chrono::Utc;
 use rcr_core::{BYTES_PER_FRAME, ProblemRange, StreamingSha256, TrackNumber};
 use rcr_drive::{CycleSummary, TrackExtractionOutcome};
@@ -16,6 +17,9 @@ const AUDIO: &str = "accepted.pcm";
 const WARNINGS: &str = "accepted.json";
 const REPORT: &str = "failed.json";
 const PARTIAL: &str = "accepted.partial";
+
+/// Left free on the volume that holds the journal, which a rip cannot go on without.
+const JOURNAL_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// The failed tracks of one job.
 pub(crate) struct RetainedTracks {
@@ -172,12 +176,7 @@ impl RetainedTracks {
         std::fs::write(notes, warnings)?;
         if std::fs::hard_link(spool, &audio).is_err() {
             // Another volume, or one without hard links.
-            let copied =
-                std::fs::copy(spool, &partial).and_then(|_| std::fs::rename(&partial, &audio));
-            if let Err(e) = copied {
-                let _ = std::fs::remove_file(&partial);
-                return Err(e);
-            }
+            copy_leaving_room(spool, &partial, &audio, None)?;
         }
         Ok(())
     }
@@ -273,6 +272,23 @@ fn make_room(dir: &Path, quota_bytes: u64, incoming: u64) -> std::io::Result<boo
     Ok(true)
 }
 
+/// Copy `spool` to `audio` by way of `partial`, unless the journal could run out of space.
+fn copy_leaving_room(
+    spool: &Path,
+    partial: &Path,
+    audio: &Path,
+    simulated_free_bytes: Option<u64>,
+) -> std::io::Result<()> {
+    let required = std::fs::metadata(spool)?.len() + JOURNAL_RESERVE_BYTES;
+    preflight_capacity_for_paths(&[partial], required, simulated_free_bytes)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::StorageFull, e))?;
+    let copied = std::fs::copy(spool, partial).and_then(|_| std::fs::rename(partial, audio));
+    if copied.is_err() {
+        let _ = std::fs::remove_file(partial);
+    }
+    copied
+}
+
 /// Remove every retained file, and the directory if nothing else is in it.
 pub(crate) fn clear(dir: &Path) -> std::io::Result<()> {
     if !dir.exists() {
@@ -283,4 +299,24 @@ pub(crate) fn clear(dir: &Path) -> std::io::Result<()> {
     }
     let _ = std::fs::remove_dir(dir);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_copy_leaves_room_for_the_journal() {
+        let dir = tempfile::tempdir().unwrap();
+        let [spool, audio, partial] = ["spool", "audio", "partial"].map(|n| dir.path().join(n));
+        std::fs::write(&spool, [7; 1000]).unwrap();
+        let enough = 1000 + JOURNAL_RESERVE_BYTES;
+
+        assert!(copy_leaving_room(&spool, &partial, &audio, Some(enough - 1)).is_err());
+        assert!(!audio.exists() && !partial.exists());
+
+        copy_leaving_room(&spool, &partial, &audio, Some(enough)).unwrap();
+        assert_eq!(std::fs::read(&audio).unwrap(), [7; 1000]);
+        assert!(!partial.exists());
+    }
 }
