@@ -366,6 +366,28 @@ fn a_track_being_saved_never_evicts_a_failed_one() {
 }
 
 #[test]
+fn a_track_being_saved_is_not_kept_when_the_folder_is_already_over_its_limit() {
+    let kept_dir = tempfile::tempdir().unwrap();
+    let quota = 450 * 2352 + 4096;
+    let older = kept_dir.path().join("older-track-01.accepted.pcm");
+    std::fs::write(&older, vec![0; quota + 1]).unwrap();
+
+    let session = Session::new(FixtureConfig::default());
+    let mut req = session.request();
+    req.failed_spool_dir = Some(kept_dir.path().into());
+    req.failed_spool_quota_bytes = quota as u64;
+    let mut tracks = 0;
+    rip_observing(&session, &req, &mut || {
+        assert_eq!(
+            files_in(kept_dir.path(), "pcm"),
+            std::slice::from_ref(&older)
+        );
+        tracks += 1;
+    });
+    assert_eq!(tracks, 2);
+}
+
+#[test]
 fn resuming_removes_what_a_killed_process_left_for_a_saved_track() {
     let session = Session::new(FixtureConfig::default());
     rip_observing(&session, &session.request(), &mut || {});
