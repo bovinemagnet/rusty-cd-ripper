@@ -2311,11 +2311,11 @@ impl Render for RustyCdRipperView {
                             .rounded_md()
                             .bg(rgb(if qualified { 0x166534 } else { 0x92400E }))
                             .text_color(rgb(0xFFFFFF))
-                            .child(if qualified {
+                            .child(text!(if qualified {
                                 "Qualified (Secure)"
                             } else {
                                 "Unqualified (Downgraded)"
-                            }),
+                            })),
                     ),
             )
             .child(

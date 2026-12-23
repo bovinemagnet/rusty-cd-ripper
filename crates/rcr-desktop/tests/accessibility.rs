@@ -208,6 +208,7 @@ fn visible_text_is_exposed_on_every_screen(cx: &mut gpui::TestAppContext) {
         missing.extend(
             expected
                 .into_iter()
+                .chain(["Qualified (Secure)"])
                 .filter(|text| !tree.contains(text))
                 .map(|text| format!("{screen:?}: {text}")),
         );
