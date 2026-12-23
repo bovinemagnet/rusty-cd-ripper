@@ -116,9 +116,13 @@ impl Bench {
 
     /// Rip the golden disc on a drive and return its first FLAC file.
     fn rip(&self, cfg: FixtureConfig) -> String {
+        self.rip_with(cfg, &[])
+    }
+
+    fn rip_with(&self, cfg: FixtureConfig, extra: &[&str]) -> String {
         let archive = self.path(&format!("archive-{}", cfg.name));
         let fixture = self.fixture("rip.json", cfg);
-        let (_, _, stderr) = rcr(&[
+        let args = [
             "rip",
             "--drive",
             "sim:bench",
@@ -130,7 +134,8 @@ impl Bench {
             &archive,
             "--offline",
             "--json",
-        ]);
+        ];
+        let (_, _, stderr) = rcr(&[&args[..], extra].concat());
         let flac = files(Path::new(&archive))
             .into_iter()
             .filter(|p| p.extension().is_some_and(|e| e == "flac"))
@@ -154,7 +159,8 @@ fn testing_and_calibrating_in_either_order_keep_each_others_evidence() {
         let bench = Bench::new();
         let (long, golden, reference) = (bench.long_disc(), bench.golden_disc(), bench.reference());
         if calibrate_first {
-            let (code, profile, stderr) = bench.calibrate(&golden, &reference, &[]);
+            let (code, profile, stderr) =
+                bench.calibrate(&golden, &reference, &["--reference-is-independent"]);
             assert_eq!(code, 0, "{stderr}");
             assert_eq!(profile["caps"]["accurateStream"], "unknown");
         }
@@ -167,7 +173,8 @@ fn testing_and_calibrating_in_either_order_keep_each_others_evidence() {
         let profile = if calibrate_first {
             report["updatedProfile"].clone()
         } else {
-            let (code, profile, stderr) = bench.calibrate(&golden, &reference, &[]);
+            let (code, profile, stderr) =
+                bench.calibrate(&golden, &reference, &["--reference-is-independent"]);
             assert_eq!(code, 0, "{stderr}");
             profile
         };
@@ -180,7 +187,7 @@ fn testing_and_calibrating_in_either_order_keep_each_others_evidence() {
         let (code, _, stderr) = bench.qualify(&golden);
         assert_eq!(code, 3);
         assert!(stderr.contains("too short"), "{stderr}");
-        let (_, profile, _) = bench.calibrate(&golden, &reference, &[]);
+        let (_, profile, _) = bench.calibrate(&golden, &reference, &["--reference-is-independent"]);
         assert_eq!(profile["caps"]["accurateStream"], "tested");
     }
 }
@@ -195,7 +202,11 @@ fn a_drive_that_fails_the_test_exits_three_and_loses_earlier_evidence() {
     let (code, report, _) = bench.qualify(&bench.fixture("jitter.json", cfg));
     assert_eq!(code, 3);
     assert_eq!(report["accurateStreamProven"], false);
-    let (_, profile, _) = bench.calibrate(&bench.golden_disc(), &bench.reference(), &[]);
+    let (_, profile, _) = bench.calibrate(
+        &bench.golden_disc(),
+        &bench.reference(),
+        &["--reference-is-independent"],
+    );
     assert_eq!(profile["caps"]["accurateStream"], "unknown");
 }
 
@@ -209,25 +220,26 @@ fn a_database_is_only_accepted_with_the_drive_test() {
 }
 
 #[test]
-fn a_reference_that_matches_without_an_offset_needs_confirmation() {
+fn a_reference_without_a_record_needs_confirmation() {
     let bench = Bench::new();
-    let zero = bench.fixture(
-        "zero.json",
-        FixtureConfig {
-            offset_frames: 0,
-            ..Bench::drive()
-        },
-    );
-    let reference = bench.reference();
-    let (code, _, stderr) = bench.calibrate(&zero, &reference, &[]);
-    assert_eq!(code, 2);
+    let golden = bench.golden_disc();
+    // A guessed offset, a rip that used it, and a copy of that rip without its record.
+    // The copy reproduces the guess, which would then look like a measurement.
+    let db = bench.path("rcr.sqlite");
+    let guess = ["calibrate", "--drive", "sim:bench", "--fixture", &golden];
+    let (code, ..) = rcr(&[&guess[..], &["--offset", "3", "--db", &db]].concat());
+    assert_eq!(code, 0);
+    let copy = bench.path("copy.flac");
+    std::fs::copy(bench.rip_with(Bench::drive(), &["--db", &db]), &copy).unwrap();
+
+    let (code, _, stderr) = bench.calibrate(&golden, &copy, &[]);
+    assert_eq!(code, 2, "{stderr}");
     assert!(stderr.contains("--reference-is-independent"), "{stderr}");
-    assert!(!Path::new(&bench.path("rcr.sqlite")).exists());
 
     let (code, profile, stderr) =
-        bench.calibrate(&zero, &reference, &["--reference-is-independent"]);
+        bench.calibrate(&golden, &bench.reference(), &["--reference-is-independent"]);
     assert_eq!(code, 0, "{stderr}");
-    assert_eq!(profile["offset"]["source"], "measured_zero");
+    assert_eq!(profile["offset"]["frames"], 6);
 }
 
 #[test]

@@ -214,8 +214,8 @@ enum Commands {
         /// The disc's first track, ripped on another drive with its offset corrected.
         #[arg(long)]
         reference_pcm: Option<PathBuf>,
-        /// Confirm that the reference was not ripped on this drive. Needed when it matches with
-        /// no offset, because this drive's own uncorrected rip would match in the same way.
+        /// Confirm that the reference was ripped on another drive with its offset corrected.
+        /// Needed when there is no `album.rip.json` beside it to show that.
         #[arg(long, requires = "reference_pcm")]
         reference_is_independent: bool,
         #[arg(long, value_enum, default_value = "manual")]
@@ -668,13 +668,16 @@ fn run(cli: Cli) -> u8 {
             let measured_offset;
 
             if let Some(ref ref_path) = reference_pcm {
-                let recorded = match check_reference_origin(ref_path, &drv.profile().key) {
-                    Ok(recorded) => recorded,
-                    Err(reason) => {
-                        eprintln!("error: {reason}");
-                        return EXIT_INVALID_OR_UNSUPPORTED;
-                    }
-                };
+                let origin = check_reference_origin(ref_path, &drv.profile().key);
+                if let Err(reason) = origin.and_then(|recorded| {
+                    // A rip from this drive reproduces whatever offset it was made with.
+                    (recorded || reference_is_independent).then_some(()).ok_or_else(|| {
+                        "nothing shows where the reference came from, and a rip from this drive would match whatever its offset; if it was ripped on another drive with its offset corrected, add --reference-is-independent".into()
+                    })
+                }) {
+                    eprintln!("error: {reason}");
+                    return EXIT_INVALID_OR_UNSUPPORTED;
+                }
                 let mut ref_frames: Vec<[i16; 2]> = Vec::new();
                 let ext = ref_path
                     .extension()
@@ -736,15 +739,6 @@ fn run(cli: Cli) -> u8 {
                     600,
                 ) {
                     Ok(Some(measured)) => {
-                        if measured.effective_frames() == 0
-                            && !recorded
-                            && !reference_is_independent
-                        {
-                            eprintln!(
-                                "error: the reference matches with no offset, but so would an uncorrected rip from this drive; if it came from another drive with its offset corrected, add --reference-is-independent"
-                            );
-                            return EXIT_INVALID_OR_UNSUPPORTED;
-                        }
                         measured_offset = measured;
                     }
                     Ok(None) => {

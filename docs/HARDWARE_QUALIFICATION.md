@@ -42,15 +42,15 @@ Per the PRD (§7 Stop Conditions and §2 Release Boundaries), **compilation alon
 clearing and audio alignment and save the result in the drive's profile. Before this, only
 the simulator could pass either check, so no physical drive could qualify.
 
-The ASUS BW-16D1HT (firmware 1.01, Ugreen USB bridge) gave the same result in two runs of
-49 seconds each, with the 10-track disc described above:
+The ASUS BW-16D1HT (firmware 1.01, Ugreen USB bridge) gave the same result in two runs, of
+27 and 22 seconds, with the 10-track disc described above:
 
 | Check | Result |
 |---|---|
-| Immediate reread | 1 ms, so the drive caches audio |
-| First read of other audio | At least 98 ms |
-| Reread after 64 + 32 other sectors | At least 50 ms every time, as for unread audio: cache eviction validated |
-| Random reads from the disc compared with a sequential read | 100 of 100 matched: accurate stream tested |
+| Immediate reread | Typically 0 ms (1 sector) and 1 ms (26 sectors), so the drive caches audio |
+| First read of other audio | At least 15 ms (1 sector) and 28 ms (26 sectors) |
+| Reread after 64 + 32 other sectors | At least 17 ms (1 sector) and 30 ms (26 sectors), as slow as unread audio: cache eviction validated |
+| Random reads from the disc compared with a sequential read | 100 matched and none differed: accurate stream tested |
 | Offset | Not measured. No independent reference was available, so the drive stays **unqualified** |
 
 Limits of this evidence: one drive, one disc and the drive's default speed. The test never

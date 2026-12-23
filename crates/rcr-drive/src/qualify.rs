@@ -86,18 +86,23 @@ pub fn qualify_drive_behaviour(
     let mut notes = Vec::new();
     let mut alignment_reads_matched = 0;
 
-    if let Some(threshold_ms) = test.fresh_read_threshold(&mut notes)? {
+    // One sector and many take different times, so each size has its own threshold.
+    test.read_span(start, 1024)?; // Let the drive spin up first.
+    if let Some(one) = test.fresh_read_threshold(1, &mut notes)?
+        && let Some(many) = test.fresh_read_threshold(max_read, &mut notes)?
+    {
+        let sizes = [(1, one), (max_read, many)];
         for bound in CACHE_BOUNDS {
             let margin = bound / 2;
-            if test.clears_cache(bound, 2, threshold_ms)?
-                && test.clears_cache(bound + margin, 4, threshold_ms)?
+            if test.clears_cache(bound, 2, sizes)?.is_some()
+                && let Some([one_ms, many_ms]) = test.clears_cache(bound + margin, 4, sizes)?
             {
                 profile.caps.cache_policy = CachePolicy::EvictionValidated {
                     cache_bound_sectors: bound,
                     margin_sectors: margin,
                 };
                 let method = format!(
-                    "Reading {bound} + {margin} other sectors made every reread take at least {threshold_ms} ms, as unread audio does"
+                    "After reading {bound} + {margin} other sectors, the fastest rereads took {one_ms} ms (1 sector) and {many_ms} ms ({max_read} sectors), as slow as unread audio"
                 );
                 notes.push(method.clone());
                 profile.cache_test_method = Some(method);
@@ -107,7 +112,7 @@ pub fn qualify_drive_behaviour(
         if profile.cache_test_method.is_none() {
             notes.push("No amount of other audio reliably cleared the drive's cache".into());
         } else {
-            alignment_reads_matched = test.aligned_reads(end, threshold_ms, &mut notes)?;
+            alignment_reads_matched = test.aligned_reads(end, many, &mut notes)?;
             if alignment_reads_matched >= ALIGNMENT_READS {
                 profile.caps.accurate_stream = CapabilityState::Tested;
             }
@@ -194,21 +199,21 @@ impl Test<'_> {
     /// The time that separates cached reads from reads of the disc, if the two are distinct.
     fn fresh_read_threshold(
         &mut self,
+        count: i32,
         notes: &mut Vec<String>,
     ) -> Result<Option<u64>, QualifyError> {
         let (mut fresh, mut cached) = (Vec::new(), Vec::new());
-        self.read_span(self.start, 1024)?; // Let the drive spin up first.
         for _ in 0..8 {
             let at = self.position();
-            self.read(at, self.max_read)?;
-            fresh.push(self.read(at - UNREAD, self.max_read)?.1);
-            cached.push(self.read(at - UNREAD, self.max_read)?.1);
+            self.read(at, count)?;
+            fresh.push(self.read(at - UNREAD, count)?.1);
+            cached.push(self.read(at - UNREAD, count)?.1);
         }
         fresh.sort_unstable();
         cached.sort_unstable();
         let (fresh, cached) = (fresh[0], cached[cached.len() / 2]);
         notes.push(format!(
-            "First reads took at least {fresh} ms and immediate rereads typically {cached} ms"
+            "Sectors read at once: {count}. First reads took at least {fresh} ms and immediate rereads typically {cached} ms"
         ));
         if fresh < cached * 2 + 2 {
             notes.push(
@@ -220,16 +225,19 @@ impl Test<'_> {
     }
 
     /// Whether reading `filler` other sectors always makes the drive read a sector from the
-    /// disc again. Rips clear the cache in the same way: with the start of the disc, repeatedly
-    /// for one sector, or with the audio after a track at the start.
+    /// disc again. Returns the fastest reread of each size if so. Rips clear the cache in the
+    /// same way: with the start of the disc, repeatedly for one sector, or with the audio after
+    /// a track at the start.
     fn clears_cache(
         &mut self,
         filler: u32,
         rounds: u32,
-        threshold_ms: u64,
-    ) -> Result<bool, QualifyError> {
+        sizes: [(i32, u64); 2],
+    ) -> Result<Option<[u64; 2]>, QualifyError> {
+        let mut fastest = [u64::MAX; 2];
         for round in 0..rounds * 2 {
-            let count = if round % 4 < 2 { 1 } else { self.max_read };
+            let size = (round % 4 / 2) as usize;
+            let (count, threshold_ms) = sizes[size];
             let at = self.position();
             let filler_at = if round % 2 == 0 {
                 self.start
@@ -240,12 +248,16 @@ impl Test<'_> {
             // The last read is of unread audio, to show that the threshold still holds.
             for target in [at, at, at - UNREAD] {
                 self.read_span(filler_at, filler as i32)?;
-                if self.read(target, count)?.1 < threshold_ms {
-                    return Ok(false);
+                let elapsed_ms = self.read(target, count)?.1;
+                if elapsed_ms < threshold_ms {
+                    return Ok(None);
+                }
+                if target == at {
+                    fastest[size] = fastest[size].min(elapsed_ms);
                 }
             }
         }
-        Ok(true)
+        Ok(Some(fastest))
     }
 
     /// Count random reads that came from the disc and matched a sequential read.
@@ -298,7 +310,7 @@ impl Test<'_> {
             matched += u32::from(elapsed_ms >= threshold_ms);
         }
         notes.push(format!(
-            "{matched} random reads from the disc matched a sequential read ({ALIGNMENT_READS} needed)"
+            "{matched} random reads from the disc matched a sequential read ({ALIGNMENT_READS} needed) and none differed"
         ));
         Ok(matched)
     }
