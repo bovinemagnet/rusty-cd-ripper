@@ -45,14 +45,14 @@ run of bad sectors: nothing was published, but every remaining sector was retrie
 Win32 errors 55 and 1167 now report a disconnected drive. This is tested with the
 simulator and synthetic error codes only; no drive has been unplugged on Windows.
 
-The desktop exposes names for its controls, and names, results and states for track rows,
-review totals and the status line, through GPUI's accessibility tree on every platform.
+The desktop exposes names for its controls, names, results and states for track rows, the
+status line and the text on each screen through GPUI's accessibility tree on every platform.
 An automated test reads that tree on each screen. Remaining accessibility gaps:
 
 - No screen reader (VoiceOver, Narrator or Orca) has been tried with the application.
 - Every button can be reached with Tab and pressed with Enter or Space, and its pane scrolls
   to show it. This is tested by position in a simulated window, not on a real display.
-- Some explanatory text, listening advice and diagnostics are visible but not exposed.
+- The column headings of the track table are not exposed, because each row names its values.
 
 Two behaviours differ from the architecture. Command deadlines are enforced by the
 operating system interface on Linux only. An unresolved track keeps a report but not its

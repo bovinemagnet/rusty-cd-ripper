@@ -3,7 +3,7 @@ use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMod
 use gpui::{
     AnyElement, App, Context, Div, FocusHandle, Focusable, Image, ImageFormat, Interactivity,
     KeyDownEvent, Role, ScrollHandle, SharedString, Stateful, StyleRefinement, Subscription,
-    Window, canvas, div, img, point, prelude::*, px, rgb,
+    Window, canvas, div, img, point, prelude::*, px, rgb, text,
 };
 use rcr_app::{Journal, RipService};
 use rcr_core::{Drive, ExtractionMode, JobEvent};
@@ -1372,7 +1372,7 @@ impl RustyCdRipperView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xl().child("First-Run Setup & Drive Qualification"))
+            .child(div().text_xl().child(text!("First-Run Setup & Drive Qualification")))
             .child(
                 div()
                     .p_3()
@@ -1412,18 +1412,18 @@ impl RustyCdRipperView {
                                 cx.notify();
                             })),
                     )
-                    .child(format!(
+                    .child(text!(format!(
                         "Network Mode: {}",
                         if self.controller.offline_mode {
                             "Offline (zero network connections)"
                         } else {
                             "Online lookups enabled (sends only Disc ID / TOC; never uploads audio or local paths)"
                         }
-                    ))
+                    )))
                     .child(
                         div()
                             .text_color(rgb(muted))
-                            .child("Privacy: No telemetry, no audio uploads, and no serial numbers or home paths in diagnostics."),
+                            .child(text!("Privacy: No telemetry, no audio uploads, and no serial numbers or home paths in diagnostics.")),
                     ),
             )
             .child(
@@ -1435,7 +1435,7 @@ impl RustyCdRipperView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(format!("Detected Drive: {drive_summary}"))
+                    .child(text!(format!("Detected Drive: {drive_summary}")))
                     .child(
                         div()
                             .flex()
@@ -1572,15 +1572,19 @@ impl RustyCdRipperView {
                     .rounded_md()
                     .bg(rgb(accent))
                     .text_color(rgb(0xFFFFFF))
-                    .child(format!(
+                    .child(text!(format!(
                         "Editing {:?}: \"{buf}_\" (Enter=save, Esc=cancel)",
                         target
-                    )),
+                    ))),
             );
         }
 
-        for note in &self.controller.last_probe_notes {
-            panel = panel.child(div().text_color(rgb(muted)).child(format!("  • {note}")));
+        for (i, note) in self.controller.last_probe_notes.iter().enumerate() {
+            panel = panel.child(
+                div()
+                    .text_color(rgb(muted))
+                    .child(text!(id = ("probe-note", i), format!("  • {note}"))),
+            );
         }
 
         panel
@@ -1595,7 +1599,11 @@ impl RustyCdRipperView {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_xl().child("Extraction Review & Verification"))
+            .child(
+                div()
+                    .text_xl()
+                    .child(text!("Extraction Review & Verification")),
+            )
             .child(
                 div()
                     .p_3()
@@ -1820,7 +1828,7 @@ impl RustyCdRipperView {
             let mut summary_box = div()
                 .id("review-counts")
                 .role(Role::Group)
-                .aria_label(format!("{extraction_counts} {reference_counts}"))
+                .aria_label("Result counts")
                 .p_3()
                 .bg(rgb(surface))
                 .border_1()
@@ -1828,11 +1836,13 @@ impl RustyCdRipperView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child("Result Counts (Separate Extraction / Reference / File Check):")
-                .child(extraction_counts)
-                .child(reference_counts);
+                .child(text!(
+                    "Result Counts (Separate Extraction / Reference / File Check):"
+                ))
+                .child(text!(extraction_counts))
+                .child(text!(reference_counts));
             if let Some(line) = ctdb_line {
-                summary_box = summary_box.child(line);
+                summary_box = summary_box.child(text!(line));
             }
             panel = panel.child(summary_box);
         }
@@ -1842,7 +1852,7 @@ impl RustyCdRipperView {
             let mut exp_box = div()
                 .id("review-explanations")
                 .role(Role::Group)
-                .aria_label(explanations.join(" "))
+                .aria_label("Track explanations")
                 .p_3()
                 .bg(rgb(surface))
                 .border_1()
@@ -1850,9 +1860,9 @@ impl RustyCdRipperView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child("Actionable Track Explanations:");
-            for line in explanations {
-                exp_box = exp_box.child(format!("  • {line}"));
+                .child(text!("Actionable Track Explanations:"));
+            for (i, line) in explanations.into_iter().enumerate() {
+                exp_box = exp_box.child(text!(id = ("explanation", i), format!("  • {line}")));
             }
             panel = panel.child(exp_box);
         }
@@ -1866,15 +1876,18 @@ impl RustyCdRipperView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child("Listening Advice (advisory only — mastering defects can exist on a perfect rip):");
+                .child(text!("Listening Advice (advisory only — mastering defects can exist on a perfect rip):"));
             for (tn, rep) in &self.controller.last_listening_advice {
-                adv_box = adv_box.child(format!(
-                    "  Track {:02} — Peak: {} | Clipped runs: {} | Clicks: {} | Dropouts: {}",
-                    tn.get(),
-                    rep.peak_percent,
-                    rep.clipped_runs.len(),
-                    rep.click_events.len(),
-                    rep.dropout_runs.len()
+                adv_box = adv_box.child(text!(
+                    id = ("advice", tn.get() as usize),
+                    format!(
+                        "  Track {:02} — Peak: {} | Clipped runs: {} | Clicks: {} | Dropouts: {}",
+                        tn.get(),
+                        rep.peak_percent,
+                        rep.clipped_runs.len(),
+                        rep.click_events.len(),
+                        rep.dropout_runs.len()
+                    )
                 ));
             }
             panel = panel.child(adv_box);
@@ -1887,7 +1900,7 @@ impl RustyCdRipperView {
                     .bg(rgb(surface))
                     .border_1()
                     .border_color(rgb(border))
-                    .child(rg.clone()),
+                    .child(text!(rg.clone())),
             );
         }
 
@@ -1895,19 +1908,11 @@ impl RustyCdRipperView {
             let mut rev_box = div()
                 .id("review-reverification")
                 .role(Role::Group)
-                .aria_label(format!(
-                    "Latest reverification: {}. {}",
-                    if rev.all_passed {
-                        "all files passed"
-                    } else {
-                        "problems found"
-                    },
-                    rev.entries
-                        .iter()
-                        .map(|e| format!("Track {}: {:?}.", e.track_number.get(), e.status))
-                        .collect::<Vec<_>>()
-                        .join(" ")
-                ))
+                .aria_label(if rev.all_passed {
+                    "Latest reverification: all files passed"
+                } else {
+                    "Latest reverification: problems found"
+                })
                 .p_3()
                 .bg(rgb(surface))
                 .border_1()
@@ -1915,18 +1920,21 @@ impl RustyCdRipperView {
                 .flex()
                 .flex_col()
                 .gap_1()
-                .child(format!(
+                .child(text!(format!(
                     "Latest Reverification ({}) — all_passed={}",
                     rev.checked_utc.to_rfc3339(),
                     rev.all_passed
-                ));
-            for e in &rev.entries {
-                rev_box = rev_box.child(format!(
-                    "  Track {:02} {} => {:?} ({})",
-                    e.track_number.get(),
-                    e.relative_path,
-                    e.status,
-                    e.detail
+                )));
+            for (i, e) in rev.entries.iter().enumerate() {
+                rev_box = rev_box.child(text!(
+                    id = ("reverification", i),
+                    format!(
+                        "  Track {:02} {} => {:?} ({})",
+                        e.track_number.get(),
+                        e.relative_path,
+                        e.status,
+                        e.detail
+                    )
                 ));
             }
             panel = panel.child(rev_box);
@@ -1940,7 +1948,7 @@ impl RustyCdRipperView {
                     .border_1()
                     .border_color(rgb(border))
                     .text_color(rgb(muted))
-                    .child(diag.lines().take(18).collect::<Vec<_>>().join("\n")),
+                    .child(text!(diag.lines().take(18).collect::<Vec<_>>().join("\n"))),
             );
         }
 
@@ -1960,7 +1968,7 @@ impl RustyCdRipperView {
                     .flex()
                     .justify_between()
                     .items_center()
-                    .child(div().text_xl().child("Session History"))
+                    .child(div().text_xl().child(text!("Session History")))
                     .child(
                         div()
                             .id("btn-clear-history")
@@ -1988,10 +1996,10 @@ impl RustyCdRipperView {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .child(div().child(state.description()))
-                .child(div().text_sm().text_color(rgb(muted)).child(
-                    "The copy is checked offline. Original extraction results are preserved.",
-                ));
+                .child(div().child(text!(state.description())))
+                .child(div().text_sm().text_color(rgb(muted)).child(text!(
+                    "The copy is checked offline. Original extraction results are preserved."
+                )));
             if let ArchiveExportState::Completed(outcome) = state {
                 let directory = outcome.directory.clone();
                 export_panel = export_panel.child(
@@ -2018,7 +2026,7 @@ impl RustyCdRipperView {
             panel = panel.child(
                 div()
                     .text_color(rgb(muted))
-                    .child("No rip sessions recorded yet."),
+                    .child(text!("No rip sessions recorded yet.")),
             );
         } else {
             for (hi, job) in self.controller.history.iter().enumerate() {
@@ -2123,14 +2131,17 @@ impl RustyCdRipperView {
                         .flex_col()
                         .items_start()
                         .gap_2()
-                        .child(format!(
-                            "{} | {} | {:?} | {:?} | complete={} | {}",
-                            job.created_utc.to_rfc3339(),
-                            job.drive_id,
-                            job.mode,
-                            job.phase,
-                            job.complete,
-                            job.archive_dir
+                        .child(text!(
+                            id = ("hist-summary", hi),
+                            format!(
+                                "{} | {} | {:?} | {:?} | complete={} | {}",
+                                job.created_utc.to_rfc3339(),
+                                job.drive_id,
+                                job.mode,
+                                job.phase,
+                                job.complete,
+                                job.archive_dir
+                            )
                         ))
                         .child(actions),
                 );
@@ -2300,11 +2311,11 @@ impl Render for RustyCdRipperView {
                             .rounded_md()
                             .bg(rgb(if qualified { 0x166534 } else { 0x92400E }))
                             .text_color(rgb(0xFFFFFF))
-                            .child(if qualified {
+                            .child(text!(if qualified {
                                 "Qualified (Secure)"
                             } else {
                                 "Unqualified (Downgraded)"
-                            }),
+                            })),
                     ),
             )
             .child(
@@ -2618,8 +2629,17 @@ impl Render for RustyCdRipperView {
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .child(div().text_base().child("Album & Extraction Settings"))
-                    .child(div().text_xs().text_color(rgb(muted)).child(disc_id_label));
+                    .child(
+                        div()
+                            .text_base()
+                            .child(text!("Album & Extraction Settings")),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(muted))
+                            .child(text!(disc_id_label)),
+                    );
 
                 if let Some(cover_img) = cover_image {
                     sidebar = sidebar.child(
@@ -2811,7 +2831,7 @@ impl Render for RustyCdRipperView {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .child(div().text_color(rgb(muted)).child(cover_label))
+                            .child(div().text_color(rgb(muted)).child(text!(cover_label)))
                             .child(
                                 div()
                                     .id("btn-fetch-cover")
@@ -2864,10 +2884,10 @@ impl Render for RustyCdRipperView {
                                     })),
                             ),
                     )
-                    .child(div().text_color(rgb(muted)).child(format!(
+                    .child(div().text_color(rgb(muted)).child(text!(format!(
                         "Archive: {}",
                         self.controller.archive_root.display()
-                    )))
+                    ))))
                     .child(
                         div()
                             .id("edit-album-dir-template")
@@ -2901,7 +2921,7 @@ impl Render for RustyCdRipperView {
                     .child(
                         div()
                             .text_color(rgb(muted))
-                            .child(format!("Preview: {preview_first}")),
+                            .child(text!(format!("Preview: {preview_first}"))),
                     )
                     .child(
                         div()
@@ -2957,14 +2977,14 @@ impl Render for RustyCdRipperView {
                                 cx.notify();
                             })),
                     )
-                    .child(div().child(format!(
+                    .child(div().child(text!(format!(
                         "Phase: {} ({}%)",
                         self.controller.active_phase_label, self.controller.album_progress_pct
-                    )))
+                    ))))
                     .child(
                         div()
                             .text_color(rgb(muted))
-                            .child(self.controller.timing_summary_label()),
+                            .child(text!(self.controller.timing_summary_label())),
                     )
                     .child(
                         div()
@@ -3013,9 +3033,9 @@ impl Render for RustyCdRipperView {
                                     })),
                             ),
                     )
-                    .child(div().text_color(rgb(muted)).child(
-                        "Keys: Tab buttons, ↑/↓ tracks, Space select, Enter expand, 1–4 screens, Cmd+R rip, Cmd+Z undo",
-                    ));
+                    .child(div().text_color(rgb(muted)).child(text!(
+                        "Keys: Tab buttons, ↑/↓ tracks, Space select, Enter expand, 1–4 screens, Cmd+R rip, Cmd+Z undo"
+                    )));
 
                 if let Some(banner) = edit_banner {
                     sidebar = sidebar.child(
@@ -3024,7 +3044,7 @@ impl Render for RustyCdRipperView {
                             .rounded_md()
                             .bg(rgb(accent))
                             .text_color(rgb(0xFFFFFF))
-                            .child(banner),
+                            .child(text!(banner)),
                     );
                 }
 
@@ -3042,10 +3062,10 @@ impl Render for RustyCdRipperView {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(format!(
+                        .child(text!(format!(
                             "Matching Releases ({}) — choose pressing:",
                             self.controller.release_candidates.len()
-                        ));
+                        )));
                     for (ci, cand) in self.controller.release_candidates.iter().enumerate() {
                         let is_selected = active_mbid == Some(cand.release_mbid.as_str());
                         let match_tag = if cand.exact_disc_id_match {
@@ -3138,12 +3158,13 @@ impl Render for RustyCdRipperView {
                     let is_focused = idx == self.controller.focused_row;
                     let sel_mark = if row.selected { "[x]" } else { "[ ]" };
                     let row_label = format!(
-                        "Track {}: {}, {}, {}, {}% complete. Extraction: {}. Reference: {}. File check: {}.",
+                        "Track {}: {}, {}, {}, {}% complete, {} attempts. Extraction: {}. Reference: {}. File check: {}.",
                         row.number.get(),
                         row.title,
                         row.artist,
                         row.duration_label,
                         row.progress_pct,
+                        row.attempts,
                         row.extraction_badge,
                         row.reference_badge,
                         row.file_check_badge
@@ -3343,11 +3364,11 @@ impl Render for RustyCdRipperView {
                         row_el = row_el.child(
                             div()
                                 .text_color(rgb(timeline_color))
-                                .child(format!("  Timeline: {timeline}")),
+                                .child(text!(format!("  Timeline: {timeline}"))),
                         );
                         let details = row.problem_details_text();
                         if details.is_empty() {
-                            row_el = row_el.child("  No problem ranges recorded.");
+                            row_el = row_el.child(text!("  No problem ranges recorded."));
                         } else {
                             for d in details {
                                 row_el = row_el.child(format!("  {d}"));
