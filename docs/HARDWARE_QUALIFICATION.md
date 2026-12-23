@@ -55,8 +55,9 @@ An automated test reads that tree on each screen. Remaining accessibility gaps:
 - Some explanatory text, listening advice and diagnostics are visible but not exposed.
 
 Two behaviours differ from the architecture. Command deadlines are enforced by the
-operating system interface on Linux only. A failed track keeps a diagnostic JSON
-snapshot under the configured quota, not its PCM spool, so a retry reads it again.
+operating system interface on Linux only. An unresolved track keeps a report but not its
+audio, because votes may not carry over to another session, so a retry reads it again. A
+track that was read but could not be saved does keep its audio (see Troubleshooting).
 
 ## Implementation Hardening Qualification — 19 December 2026
 

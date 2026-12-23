@@ -35,6 +35,11 @@ rename support from the destination filesystem.
 - **Desktop**: Use **Clear Metadata Cache (Keep Audio)** on the **Setup** screen, or **Clear History (Keep Audio)** on the **History** screen.
 - **CLI**: Run `rcr clear-cache --cache-db <PATH>` or `rcr clear-history --db <PATH>`. Neither command modifies archived audio files.
 
+## A Track Was Read but Could Not Be Saved
+- If saving fails or is cancelled after a track has been read (for example, because the disk is full), its audio is kept. Fix the problem, then resume the job: the disc is checked, the kept audio is compared with its recorded SHA-256, and the track is saved without being read again. The manifest carries a warning that says so.
+- Kept audio is in a folder beside the journal, named after it with the extension `failed-tracks`. It is limited to 512 MiB, and the oldest is removed first. It is deleted once the track is saved, or when session history is cleared.
+- A track with unresolved sectors keeps a report but no audio, and a retry reads the whole track. Nothing is kept if the application is killed, or if the session has no journal file.
+
 ## Resume Settings Changed or Legacy Session
 - Resume freezes the original track selection, metadata, output formats and roots, naming, extraction policy, and drive correction/capabilities. Restore those settings before retrying. Desktop History restores the saved request automatically; changing extraction settings requires a new job.
 - Journals migrate to schema v3 with a backup that includes committed WAL data. Older jobs without frozen settings, or jobs without an original disc PCM anchor, cannot be safely resumed. Existing archives remain available for offline verification and portable re-encoding.

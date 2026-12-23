@@ -4,6 +4,7 @@ use crate::publish::{
     publish_bytes_no_clobber, publish_file_no_clobber, publish_file_no_clobber_cancellable,
     publish_manifest_snapshot, resolve_safe_destination, verify_job_owns_directory,
 };
+use crate::retained::RetainedTracks;
 use chrono::Utc;
 use rcr_audio::{
     AudioCodec, AudioError, CueTrackEntry, Encoder, FlacEncoder, Mp3Encoder, Mp3Preset, PcmSpool,
@@ -140,9 +141,10 @@ pub struct RipRequest {
     pub simulate_mp3_failure: bool,
     /// Optional toggle for writing cover art sidecar (`cover.jpg`/`cover.png`) alongside audio (FR-12; default true).
     pub write_cover_sidecar: bool,
-    /// Optional directory for retaining failed/interrupted track diagnostic snapshots under a bounded quota (ADR-08 §5).
+    /// Where to keep failed tracks for a retry (ADR-08 §5). By default this is beside the
+    /// journal, or nowhere if the journal is in memory.
     pub failed_spool_dir: Option<PathBuf>,
-    /// Maximum total bytes retained under `failed_spool_dir` (default 512 MiB, ADR-08 §5).
+    /// Maximum total bytes kept there; 0 keeps nothing (default 512 MiB, ADR-08 §5).
     pub failed_spool_quota_bytes: u64,
 }
 
@@ -308,7 +310,10 @@ impl RipService {
                             | JobPhase::Retrying
                     ) {
                         run.phase = JobPhase::Cancelled;
-                        run.result = Some(ExtractionResult::Cancelled);
+                        // Accepted audio stays accepted when only saving it was cancelled.
+                        if run.pcm_sha256.is_none() {
+                            run.result = Some(ExtractionResult::Cancelled);
+                        }
                         self.journal.upsert_track_run(&run)?;
                     }
                 }
@@ -466,6 +471,7 @@ impl RipService {
             req.simulated_free_bytes,
         )?;
 
+        let mut unsaved_runs: BTreeMap<TrackNumber, Vec<TrackRunRecord>> = BTreeMap::new();
         // Check resume identity or create a new job (FR-16, ADR-08 §4)
         let (job_id, existing_completed_tracks, existing_artifacts_by_track) = if let Some(
             ref resume_id,
@@ -536,7 +542,10 @@ impl RipService {
             let runs = self.journal.get_track_runs(resume_id)?;
             let mut completed_map: BTreeMap<TrackNumber, TrackRunRecord> = BTreeMap::new();
             for r in runs {
-                if r.phase == JobPhase::Saved && r.pcm_sha256.is_some() {
+                if r.phase != JobPhase::Saved {
+                    unsaved_runs.entry(r.track_number).or_default().push(r);
+                } else if r.cycle == 1 && r.pcm_sha256.is_some() {
+                    // Cycle 1 carries the overall result; later cycles describe one pass only.
                     completed_map.insert(r.track_number, r);
                 }
             }
@@ -609,6 +618,13 @@ impl RipService {
         let mut sibling_wav_cue_entries: Vec<CueTrackEntry> = Vec::new();
 
         let staging_dir = tempfile::tempdir()?;
+        let retained = RetainedTracks::new(
+            req.failed_spool_dir
+                .clone()
+                .or_else(|| self.journal.failed_tracks_dir()),
+            req.failed_spool_quota_bytes,
+            &job_id,
+        );
         let total_album_sectors: u32 = selected_tracks
             .iter()
             .filter_map(|&tn| layout.track(tn))
@@ -836,65 +852,74 @@ impl RipService {
                 }
             }
 
-            emit(
-                Some(track_num),
-                EventKind::TrackPhaseChanged {
-                    phase: JobPhase::Reading,
-                },
-            );
-            self.journal.upsert_track_run(&TrackRunRecord {
-                job_id: job_id.clone(),
-                track_number: track_num,
-                cycle: 1,
-                phase: JobPhase::Reading,
-                result: None,
-                pcm_sha256: None,
-                frames: track.frames,
-                retries: 0,
-                min_independent_reads: 0,
-                peak_sample: None,
-                ar_v1_hex: None,
-                ar_v2_hex: None,
-                test_and_copy_match: None,
-            })?;
-
-            let mut progress_cb = |done: u32, total: u32, attempts: u32, retrying: bool| {
-                let elapsed_ms = job_start_time.elapsed().as_millis() as u64;
-                let phase = if retrying {
-                    JobPhase::Retrying
-                } else {
-                    JobPhase::Reading
-                };
-                let album_done = (album_sectors_done + done).min(total_album_sectors);
-                let (speed_x, eta_ms) = rcr_core::compute_speed_and_stable_eta(
-                    album_done,
-                    total_album_sectors,
-                    elapsed_ms,
-                );
+            let restored = unsaved_runs.get(&track_num).and_then(|runs| {
+                let evidence = self.journal.get_evidence_ranges(&job_id, track_num).ok()?;
+                retained.restore(track_num, track.frames, runs, evidence)
+            });
+            let outcome = if let Some(outcome) = restored {
+                outcome
+            } else {
+                retained.remove(track_num);
                 emit(
                     Some(track_num),
-                    EventKind::Progress {
-                        phase,
-                        track_sectors_done: done,
-                        track_sectors_total: total,
-                        album_sectors_done: album_done,
-                        album_sectors_total: total_album_sectors,
-                        attempts,
-                        speed_x,
-                        elapsed_ms,
-                        eta_ms,
+                    EventKind::TrackPhaseChanged {
+                        phase: JobPhase::Reading,
                     },
                 );
-            };
+                self.journal.upsert_track_run(&TrackRunRecord {
+                    job_id: job_id.clone(),
+                    track_number: track_num,
+                    cycle: 1,
+                    phase: JobPhase::Reading,
+                    result: None,
+                    pcm_sha256: None,
+                    frames: track.frames,
+                    retries: 0,
+                    min_independent_reads: 0,
+                    peak_sample: None,
+                    ar_v1_hex: None,
+                    ar_v2_hex: None,
+                    test_and_copy_match: None,
+                })?;
 
-            let outcome = extractor.extract_track(
-                drive,
-                &snapshot,
-                track,
-                req.mode,
-                control,
-                Some(&mut progress_cb),
-            )?;
+                let mut progress_cb = |done: u32, total: u32, attempts: u32, retrying: bool| {
+                    let elapsed_ms = job_start_time.elapsed().as_millis() as u64;
+                    let phase = if retrying {
+                        JobPhase::Retrying
+                    } else {
+                        JobPhase::Reading
+                    };
+                    let album_done = (album_sectors_done + done).min(total_album_sectors);
+                    let (speed_x, eta_ms) = rcr_core::compute_speed_and_stable_eta(
+                        album_done,
+                        total_album_sectors,
+                        elapsed_ms,
+                    );
+                    emit(
+                        Some(track_num),
+                        EventKind::Progress {
+                            phase,
+                            track_sectors_done: done,
+                            track_sectors_total: total,
+                            album_sectors_done: album_done,
+                            album_sectors_total: total_album_sectors,
+                            attempts,
+                            speed_x,
+                            elapsed_ms,
+                            eta_ms,
+                        },
+                    );
+                };
+
+                extractor.extract_track(
+                    drive,
+                    &snapshot,
+                    track,
+                    req.mode,
+                    control,
+                    Some(&mut progress_cb),
+                )?
+            };
 
             all_warnings.extend(outcome.warnings.clone());
             let mut combined_ranges = outcome.recovered.clone();
@@ -934,17 +959,8 @@ impl RipService {
                 if matches!(
                     outcome.result,
                     ExtractionResult::Unresolved | ExtractionResult::Interrupted
-                ) && let Some(ref fdir) = req.failed_spool_dir
-                    && req.failed_spool_quota_bytes > 0
-                {
-                    let _ = retain_failed_track_snapshot(
-                        fdir,
-                        req.failed_spool_quota_bytes,
-                        &job_id,
-                        track_num,
-                        &outcome.unresolved,
-                        &outcome.warnings,
-                    );
+                ) {
+                    let _ = retained.keep_report(track_num, &outcome.unresolved, &outcome.warnings);
                 }
                 ctdb_all_tracks_fed = false;
                 track_manifests.push(TrackManifest {
@@ -1000,6 +1016,39 @@ impl RipService {
                 spool.write_pcm_bytes(chunk)
             })?;
             let (pcm_sha256, ar_local) = spool.finalize()?;
+
+            // Journal the acceptance before anything can fail, so that a retry can check the
+            // kept audio against it.
+            let accepted = TrackRunRecord {
+                job_id: job_id.clone(),
+                track_number: track_num,
+                cycle: 1,
+                phase: JobPhase::Accepted,
+                result: Some(outcome.result),
+                pcm_sha256: Some(pcm_sha256.clone()),
+                frames: track.frames,
+                retries: outcome.retries,
+                min_independent_reads: outcome.min_independent_reads,
+                peak_sample: Some(spool.peak_sample()),
+                ar_v1_hex: Some(ar_local.v1_hex()),
+                ar_v2_hex: Some(ar_local.v2_hex()),
+                test_and_copy_match: outcome.test_and_copy_match,
+            };
+            // Cycle 1 carries the track's overall result, so only later cycles need their own row.
+            let later_cycles = outcome.cycle_summaries.iter().filter(|cyc| cyc.cycle != 1);
+            let mut runs = vec![accepted.clone()];
+            runs.extend(later_cycles.map(|cyc| TrackRunRecord {
+                cycle: cyc.cycle,
+                result: Some(cyc.result),
+                pcm_sha256: cyc.pcm_sha256.clone(),
+                retries: cyc.retries,
+                min_independent_reads: cyc.min_independent_reads,
+                ..accepted.clone()
+            }));
+            for run in &runs {
+                self.journal.upsert_track_run(run)?;
+            }
+            let keep = retained.keep_unless_saved(track_num, spool.path(), &outcome.warnings);
 
             let ar_manifest: AccurateRipManifest =
                 if let Some(ref pressings) = req.synthetic_accuraterip_pressings {
@@ -1258,38 +1307,11 @@ impl RipService {
                 isrc: track.isrc.clone(),
             });
 
-            for cyc in &outcome.cycle_summaries {
-                self.journal.upsert_track_run(&TrackRunRecord {
-                    job_id: job_id.clone(),
-                    track_number: track_num,
-                    cycle: cyc.cycle,
-                    phase: JobPhase::Saved,
-                    result: Some(cyc.result),
-                    pcm_sha256: cyc.pcm_sha256.clone(),
-                    frames: track.frames,
-                    retries: cyc.retries,
-                    min_independent_reads: cyc.min_independent_reads,
-                    peak_sample: Some(spool.peak_sample()),
-                    ar_v1_hex: Some(ar_local.v1_hex()),
-                    ar_v2_hex: Some(ar_local.v2_hex()),
-                    test_and_copy_match: outcome.test_and_copy_match,
-                })?;
+            for mut run in runs {
+                run.phase = JobPhase::Saved;
+                self.journal.upsert_track_run(&run)?;
             }
-            self.journal.upsert_track_run(&TrackRunRecord {
-                job_id: job_id.clone(),
-                track_number: track_num,
-                cycle: 1,
-                phase: JobPhase::Saved,
-                result: Some(outcome.result),
-                pcm_sha256: Some(pcm_sha256.clone()),
-                frames: track.frames,
-                retries: outcome.retries,
-                min_independent_reads: outcome.min_independent_reads,
-                peak_sample: Some(spool.peak_sample()),
-                ar_v1_hex: Some(ar_local.v1_hex()),
-                ar_v2_hex: Some(ar_local.v2_hex()),
-                test_and_copy_match: outcome.test_and_copy_match,
-            })?;
+            keep.saved();
 
             track_manifests.push(TrackManifest {
                 number: track_num,
@@ -1983,58 +2005,4 @@ fn redact_serial_numbers(input: &str) -> String {
         joined.push('\n');
     }
     joined
-}
-
-/// Retain a compact failed-track recovery/diagnostic snapshot under `dir` while enforcing
-/// `quota_bytes` by evicting oldest retained files first (ADR-08 §5).
-fn retain_failed_track_snapshot(
-    dir: &Path,
-    quota_bytes: u64,
-    job_id: &str,
-    track_number: TrackNumber,
-    unresolved: &[rcr_core::ProblemRange],
-    warnings: &[String],
-) -> std::io::Result<PathBuf> {
-    std::fs::create_dir_all(dir)?;
-    let payload = serde_json::to_vec_pretty(&serde_json::json!({
-        "jobId": job_id,
-        "trackNumber": track_number.get(),
-        "savedUtc": Utc::now().to_rfc3339(),
-        "unresolved": unresolved,
-        "warnings": warnings,
-    }))
-    .unwrap_or_default();
-    let dest = dir.join(format!(
-        "{job_id}-track-{:02}.failed.json",
-        track_number.get()
-    ));
-    std::fs::write(&dest, &payload)?;
-
-    // Enforce bounded quota by evicting oldest retained files if total exceeds quota_bytes.
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total = 0u64;
-    if let Ok(rd) = std::fs::read_dir(dir) {
-        for entry in rd.flatten() {
-            if let Ok(meta) = entry.metadata()
-                && meta.is_file()
-            {
-                let len = meta.len();
-                total = total.saturating_add(len);
-                let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                files.push((entry.path(), len, mtime));
-            }
-        }
-    }
-    if total > quota_bytes {
-        files.sort_by_key(|(_, _, t)| *t);
-        for (p, len, _) in files {
-            if total <= quota_bytes || p == dest {
-                break;
-            }
-            if std::fs::remove_file(&p).is_ok() {
-                total = total.saturating_sub(len);
-            }
-        }
-    }
-    Ok(dest)
 }
