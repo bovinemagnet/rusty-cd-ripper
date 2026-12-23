@@ -849,7 +849,7 @@ impl DesktopController {
         self.save_settings();
     }
 
-    /// Cycle screens via Tab for keyboard-only navigation (PRD §7 Accessibility).
+    /// Cycle screens via Ctrl+Tab for keyboard-only navigation (PRD §7 Accessibility).
     pub fn cycle_screen(&mut self) {
         self.screen = match self.screen {
             AppScreen::FirstRun => AppScreen::Workspace,

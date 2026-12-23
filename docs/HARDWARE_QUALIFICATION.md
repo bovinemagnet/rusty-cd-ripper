@@ -50,8 +50,9 @@ review totals and the status line, through GPUI's accessibility tree on every pl
 An automated test reads that tree on each screen. Remaining accessibility gaps:
 
 - No screen reader (VoiceOver, Narrator or Orca) has been tried with the application.
-- Buttons are not individual keyboard focus stops. Shortcuts cover lookup, selection,
-  title and artist editing, mode, formats, extraction, cancellation and navigation.
+- Every button can be reached with Tab and pressed with Enter or Space, but a pane does not
+  scroll to follow the focus. A focused button outside the visible part of a pane needs a
+  mouse or trackpad to bring it into view.
 - Some explanatory text, listening advice and diagnostics are visible but not exposed.
 
 Two behaviours differ from the architecture. Command deadlines are enforced by the
