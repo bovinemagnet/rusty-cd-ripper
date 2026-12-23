@@ -1,8 +1,9 @@
 use crate::archive_export::ArchiveExportState;
 use crate::controller::{AppScreen, DesktopController, InlineEditTarget, ThemeMode};
 use gpui::{
-    Context, FocusHandle, Focusable, Image, ImageFormat, KeyDownEvent, Role, SharedString,
-    Subscription, Window, div, img, prelude::*, px, rgb,
+    AnyElement, App, Context, Div, FocusHandle, Focusable, Image, ImageFormat, Interactivity,
+    KeyDownEvent, Role, ScrollHandle, SharedString, Stateful, StyleRefinement, Subscription,
+    Window, canvas, div, img, point, prelude::*, px, rgb,
 };
 use rcr_app::{Journal, RipService};
 use rcr_core::{Drive, ExtractionMode, JobEvent};
@@ -10,29 +11,122 @@ use rcr_providers::{
     CoverArtClient, DEFAULT_CAA_BASE_URL, DEFAULT_MB_BASE_URL, MusicBrainzClient, MusicBrainzError,
     ProviderCache,
 };
+use std::cell::Cell;
+use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
 use std::time::Duration;
 
 /// Button text that is also its accessible name, so the two cannot drift apart (PRD §7).
-trait ButtonText: StatefulInteractiveElement + ParentElement + Sized {
-    fn button_text(self, text: impl Into<SharedString>) -> Self {
-        let text = text.into();
-        self.role(Role::Button)
-            .aria_label(text.clone())
-            .tab_stop_button()
-            .child(text)
-    }
+trait ButtonText: Sized {
+    fn tab_stop_button(self) -> TabStop;
 
-    /// Reachable with Tab, and marked while the keyboard is in use. The colours
-    /// contrast with both themes, and no size changes, so nothing moves.
-    fn tab_stop_button(self) -> Self {
-        self.tab_index(0)
-            .focus_visible(|style| style.bg(rgb(0xB45309)).text_color(rgb(0xFFFFFF)))
+    fn button_text(self, text: impl Into<SharedString>) -> TabStop {
+        let text = text.into();
+        self.tab_stop_button()
+            .role(Role::Button)
+            .aria_label(text.clone())
+            .child(text)
     }
 }
 
-impl<E: StatefulInteractiveElement + ParentElement> ButtonText for E {}
+impl ButtonText for Stateful<Div> {
+    fn tab_stop_button(self) -> TabStop {
+        TabStop { button: self }
+    }
+}
+
+/// A button that Tab can reach and that scrolls into view when it gains the focus.
+#[derive(IntoElement)]
+struct TabStop {
+    button: Stateful<Div>,
+}
+
+impl RenderOnce for TabStop {
+    fn render(mut self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.button.interactivity().element_id.clone();
+        let state = window.use_keyed_state(id.expect("buttons have ids"), cx, |_, cx| {
+            (
+                cx.focus_handle().tab_index(0).tab_stop(true),
+                Rc::new(Cell::new(false)),
+            )
+        });
+        let (focus, was_focused) = state.read(cx).clone();
+        let is_focused = focus.is_focused(window);
+        // Only when the focus arrives, so the mouse wheel can still scroll away from it.
+        let gained_focus = !was_focused.replace(is_focused) && is_focused;
+        // The colours contrast with both themes, and no size changes, so nothing moves.
+        self.button
+            .track_focus(&focus)
+            .focus_visible(|style| style.bg(rgb(0xB45309)).text_color(rgb(0xFFFFFF)))
+            .when(is_focused, |button| {
+                button.debug_selector(|| "focused-button".into())
+            })
+            .when(gained_focus, |button| button.child(scroll_into_view()))
+    }
+}
+
+/// Added to an element for one frame, asks the pane around it to bring it into view.
+fn scroll_into_view() -> impl IntoElement {
+    canvas(
+        |bounds, window, _| window.request_autoscroll(bounds),
+        |_, _, _, _| {},
+    )
+    .absolute()
+    .inset_0()
+}
+
+/// A vertically scrolling pane that answers [`scroll_into_view`].
+fn scroll_pane(id: &'static str, window: &mut Window, cx: &mut App) -> Stateful<Div> {
+    let scroll = window
+        .use_keyed_state(id, cx, |_, _| ScrollHandle::new())
+        .read(cx)
+        .clone();
+    let handle = scroll.clone();
+    div()
+        .on_children_prepainted(move |_, window, cx| {
+            let Some(item) = window.take_autoscroll() else {
+                return;
+            };
+            let pane = scroll.bounds();
+            let margin = px(8.0);
+            let shift = if item.top() < pane.top() || item.size.height > pane.size.height {
+                pane.top() + margin - item.top()
+            } else if item.bottom() > pane.bottom() {
+                pane.bottom() - margin - item.bottom()
+            } else {
+                return;
+            };
+            // The pane limits the offset to its content when it is next drawn.
+            scroll.set_offset(scroll.offset() + point(px(0.0), shift));
+            window.defer(cx, |window, _| window.refresh());
+        })
+        .id(id)
+        .debug_selector(|| id.into())
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&handle)
+}
+
+impl Styled for TabStop {
+    fn style(&mut self) -> &mut StyleRefinement {
+        self.button.style()
+    }
+}
+
+impl InteractiveElement for TabStop {
+    fn interactivity(&mut self) -> &mut Interactivity {
+        self.button.interactivity()
+    }
+}
+
+impl StatefulInteractiveElement for TabStop {}
+
+impl ParentElement for TabStop {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        self.button.extend(elements);
+    }
+}
 
 /// Main GPUI desktop view for Rusty CD Ripper (PRD §3, ADR-01).
 /// Performs all optical I/O and encoding on a background executor so the GPUI thread never blocks.
@@ -40,6 +134,7 @@ pub struct RustyCdRipperView {
     pub controller: DesktopController,
     focus_handle: FocusHandle,
     focus_lost: Option<Subscription>,
+    reveal_active_row: bool,
 }
 
 impl RustyCdRipperView {
@@ -48,6 +143,7 @@ impl RustyCdRipperView {
             controller,
             focus_handle: cx.focus_handle(),
             focus_lost: None,
+            reveal_active_row: false,
         }
     }
 
@@ -130,11 +226,13 @@ impl RustyCdRipperView {
             "up" => {
                 window.focus(&self.focus_handle, cx);
                 self.controller.move_focus_up();
+                self.reveal_active_row = true;
                 cx.notify();
             }
             "down" => {
                 window.focus(&self.focus_handle, cx);
                 self.controller.move_focus_down();
+                self.reveal_active_row = true;
                 cx.notify();
             }
             "space" if on_track_table => {
@@ -147,6 +245,7 @@ impl RustyCdRipperView {
                     self.controller.acknowledge_first_run(online);
                 } else {
                     self.controller.toggle_focused_expanded();
+                    self.reveal_active_row = true;
                 }
                 cx.notify();
             }
@@ -1250,15 +1349,8 @@ impl RustyCdRipperView {
         );
     }
 
-    fn render_first_run(
-        &self,
-        surface: u32,
-        btn_bg: u32,
-        border: u32,
-        accent: u32,
-        muted: u32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_first_run(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, surface, btn_bg, border, _, accent, muted) = self.palette();
         let drive_summary = match &self.controller.active_profile {
             Some(p) => format!(
                 "{} {} (FW {}, {:?}, bridge={}) | Offset: {:?} | Cache: {} | Qualified: {}",
@@ -1274,11 +1366,8 @@ impl RustyCdRipperView {
             None => "No drive inspected yet".into(),
         };
 
-        let mut panel = div()
-            .id("scroll-first-run")
+        let mut panel = scroll_pane("scroll-first-run", window, cx)
             .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .p_6()
             .flex()
             .flex_col()
@@ -1497,21 +1586,11 @@ impl RustyCdRipperView {
         panel
     }
 
-    fn render_review(
-        &self,
-        surface: u32,
-        btn_bg: u32,
-        border: u32,
-        accent: u32,
-        muted: u32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_review(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, surface, btn_bg, border, _, accent, muted) = self.palette();
         let affected = self.controller.affected_tracks_for_retry();
-        let mut panel = div()
-            .id("scroll-review")
+        let mut panel = scroll_pane("scroll-review", window, cx)
             .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .p_6()
             .flex()
             .flex_col()
@@ -1868,19 +1947,10 @@ impl RustyCdRipperView {
         panel
     }
 
-    fn render_history(
-        &self,
-        surface: u32,
-        btn_bg: u32,
-        border: u32,
-        muted: u32,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let mut panel = div()
-            .id("scroll-history")
+    fn render_history(&self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (_, surface, btn_bg, border, _, _, muted) = self.palette();
+        let mut panel = scroll_pane("scroll-history", window, cx)
             .flex_1()
-            .min_h_0()
-            .overflow_y_scroll()
             .p_6()
             .flex()
             .flex_col()
@@ -2085,6 +2155,7 @@ impl Render for RustyCdRipperView {
                 window.focus(&this.focus_handle, cx);
             }));
         }
+        let reveal_active_row = std::mem::take(&mut self.reveal_active_row);
         let (bg, surface, btn_bg, border, fg, accent, muted) = self.palette();
         let qualified = self
             .controller
@@ -2093,6 +2164,10 @@ impl Render for RustyCdRipperView {
             .is_some_and(|p| p.qualified_for_secure());
 
         let top_bar = div()
+            // Always in view, so its buttons must not scroll the panes drawn after it.
+            .on_children_prepainted(|_, window, _| {
+                window.take_autoscroll();
+            })
             .flex()
             .flex_wrap()
             .items_center()
@@ -2443,17 +2518,17 @@ impl Render for RustyCdRipperView {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_first_run(surface, btn_bg, border, accent, muted, cx)),
+                .child(self.render_first_run(window, cx)),
             AppScreen::Review => div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_review(surface, btn_bg, border, accent, muted, cx)),
+                .child(self.render_review(window, cx)),
             AppScreen::History => div()
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_history(surface, btn_bg, border, muted, cx)),
+                .child(self.render_history(window, cx)),
             AppScreen::Workspace => {
                 let album_title = self
                     .controller
@@ -2534,11 +2609,8 @@ impl Render for RustyCdRipperView {
                     .map(|id| format!("Disc ID: {id}"))
                     .unwrap_or_else(|| "Disc ID: (no disc)".into());
 
-                let mut sidebar = div()
-                    .id("scroll-sidebar")
+                let mut sidebar = scroll_pane("scroll-sidebar", window, cx)
                     .w(px(300.0))
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .p_3()
                     .bg(rgb(surface))
                     .border_r_1()
@@ -3033,11 +3105,8 @@ impl Render for RustyCdRipperView {
                 }
 
                 // Central track table with aligned flex columns and SEPARATE Extraction, Reference, and File Check columns (PRD §5)
-                let mut table = div()
-                    .id("scroll-tracks")
+                let mut table = scroll_pane("scroll-tracks", window, cx)
                     .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
                     .p_3()
                     .flex()
                     .flex_col()
@@ -3082,6 +3151,10 @@ impl Render for RustyCdRipperView {
                     let row_details = row.problem_details_text().join("; ");
                     let mut row_el = div()
                         .id(("track-row", idx))
+                        .when(is_focused, |row| row.debug_selector(|| "active-row".into()))
+                        .when(is_focused && reveal_active_row, |row| {
+                            row.child(scroll_into_view())
+                        })
                         .flex()
                         .flex_col()
                         .px_2()

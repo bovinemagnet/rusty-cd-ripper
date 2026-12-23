@@ -178,3 +178,221 @@ fn shortcuts_survive_mouse_clicks_and_buttons_that_disappear(cx: &mut TestAppCon
         assert!(!v.controller.track_rows[0].selected);
     });
 }
+
+/// Scrolling is checked by where things are drawn, which release builds do not record.
+#[cfg(debug_assertions)]
+mod scrolling {
+    use super::*;
+    use gpui::{Bounds, Pixels, ScrollDelta, ScrollEvent, point, px, size};
+    use rcr_drive::{FixtureConfig, SimulatedDrive};
+
+    /// A ripped disc with more tracks and sessions than fit in a short window.
+    fn open_short(
+        cx: &mut TestAppContext,
+        screen: AppScreen,
+    ) -> (Entity<RustyCdRipperView>, &mut VisualTestContext) {
+        let (view, cx) = open(cx, screen);
+        view.update(cx, |v, cx| {
+            let mut drive = SimulatedDrive::from_fixture("sim:golden", FixtureConfig::default());
+            v.controller.run_extraction(&mut drive, false).unwrap();
+            v.controller.screen = screen;
+            let rows = v.controller.track_rows.clone();
+            let sessions = v.controller.history.clone();
+            for _ in 0..4 {
+                v.controller.track_rows.extend(rows.clone());
+                v.controller.history.extend(sessions.clone());
+            }
+            cx.notify();
+        });
+        cx.simulate_resize(size(px(1600.0), px(280.0)));
+        cx.run_until_parked();
+        (view, cx)
+    }
+
+    fn bounds(cx: &mut VisualTestContext, selector: &'static str) -> Bounds<Pixels> {
+        cx.debug_bounds(selector)
+            .unwrap_or_else(|| panic!("{selector} is not drawn"))
+    }
+
+    fn is_visible(cx: &mut VisualTestContext, selector: &'static str, pane: &'static str) -> bool {
+        let (item, pane) = (bounds(cx, selector), bounds(cx, pane));
+        pane.top() <= item.top() && item.bottom() <= pane.bottom()
+    }
+
+    fn wheel(cx: &mut VisualTestContext, pane: &'static str, lines: f32) {
+        let position = bounds(cx, pane).center();
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Lines(point(0.0, lines)),
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    }
+
+    /// Fails if everything in the pane fits, because scrolling would then go untested.
+    fn assert_overflows(cx: &mut VisualTestContext, item: &'static str, pane: &'static str) {
+        assert!(is_visible(cx, item, pane), "{item} starts outside {pane}");
+        wheel(cx, pane, -1000.0);
+        assert!(!is_visible(cx, item, pane), "{pane} does not overflow");
+        wheel(cx, pane, 1000.0);
+        assert!(is_visible(cx, item, pane));
+    }
+
+    /// Tabs from the `first` button in the panes to the last, then back again.
+    fn assert_tab_shows_every_button(
+        cx: &mut TestAppContext,
+        screen: AppScreen,
+        panes: &[&'static str],
+        first: &str,
+    ) {
+        let (_, cx) = open_short(cx, screen);
+        tab_to(cx, first);
+        assert_overflows(cx, "focused-button", panes[0]);
+        if panes.contains(&"scroll-tracks") {
+            assert_overflows(cx, "active-row", "scroll-tracks");
+        }
+        let mut hidden = Vec::new();
+        let mut count = 0;
+        for key in ["tab", "shift-tab"] {
+            loop {
+                let x = bounds(cx, "focused-button").center().x;
+                let pane = *panes
+                    .iter()
+                    .find(|pane| {
+                        let pane = bounds(cx, pane);
+                        pane.left() <= x && x <= pane.right()
+                    })
+                    .unwrap();
+                if !is_visible(cx, "focused-button", pane) {
+                    hidden.push(format!(
+                        "{key} to {:?} at {:?} in {pane} at {:?}",
+                        focused(cx),
+                        bounds(cx, "focused-button"),
+                        bounds(cx, pane),
+                    ));
+                }
+                if key == "shift-tab" && focused(cx).starts_with(first) {
+                    break;
+                }
+                press(cx, key);
+                if focused(cx).starts_with("Drive: ") {
+                    press(cx, "shift-tab");
+                    break;
+                }
+                count += 1;
+            }
+        }
+        assert!(count > 5, "visited only {count}");
+        assert!(hidden.is_empty(), "hidden:\n{}", hidden.join("\n"));
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_the_setup_screen(cx: &mut TestAppContext) {
+        assert_tab_shows_every_button(
+            cx,
+            AppScreen::FirstRun,
+            &["scroll-first-run"],
+            "Archive Root: ",
+        );
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_the_workspace(cx: &mut TestAppContext) {
+        assert_tab_shows_every_button(
+            cx,
+            AppScreen::Workspace,
+            &["scroll-sidebar", "scroll-tracks"],
+            "Album: ",
+        );
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_the_review(cx: &mut TestAppContext) {
+        assert_tab_shows_every_button(cx, AppScreen::Review, &["scroll-review"], "Retry Affected");
+    }
+
+    #[gpui::test]
+    fn tab_scrolls_the_history(cx: &mut TestAppContext) {
+        assert_tab_shows_every_button(cx, AppScreen::History, &["scroll-history"], "Clear History");
+    }
+
+    #[gpui::test]
+    fn arrow_keys_keep_the_active_track_in_view(cx: &mut TestAppContext) {
+        let (view, cx) = open_short(cx, AppScreen::Workspace);
+        let last = view.update(cx, |v, _| v.controller.track_rows.len() - 1);
+        for (key, target) in [("down", last), ("up", 0)] {
+            for _ in 0..last {
+                press(cx, key);
+                assert!(
+                    is_visible(cx, "active-row", "scroll-tracks"),
+                    "{:?} is outside {:?}",
+                    bounds(cx, "active-row"),
+                    bounds(cx, "scroll-tracks"),
+                );
+            }
+            view.update(cx, |v, _| assert_eq!(v.controller.focused_row, target));
+        }
+    }
+
+    #[gpui::test]
+    fn details_opened_with_enter_are_scrolled_into_view(cx: &mut TestAppContext) {
+        let (view, cx) = open_short(cx, AppScreen::Workspace);
+        // Stop on the last row that fits without scrolling.
+        let first = bounds(cx, "active-row");
+        let pane = bounds(cx, "scroll-tracks");
+        let mut last = first;
+        while last.bottom() + first.size.height <= pane.bottom() {
+            press(cx, "down");
+            last = bounds(cx, "active-row");
+        }
+        press(cx, "enter");
+        view.update(cx, |v, _| {
+            assert!(v.controller.track_rows[v.controller.focused_row].expanded)
+        });
+        assert!(bounds(cx, "active-row").size.height > last.size.height);
+        assert!(
+            is_visible(cx, "active-row", "scroll-tracks"),
+            "{:?} is outside {pane:?}",
+            bounds(cx, "active-row"),
+        );
+    }
+
+    #[gpui::test]
+    fn a_pane_moves_only_when_the_focus_would_be_hidden(cx: &mut TestAppContext) {
+        let (view, cx) = open_short(cx, AppScreen::Workspace);
+
+        tab_to(cx, "Album: ");
+        let album = bounds(cx, "focused-button");
+
+        // The first track is already visible, so reaching its buttons moves nothing.
+        let row = bounds(cx, "active-row");
+        tab_to(cx, "Deselect track 1");
+        assert_eq!(bounds(cx, "active-row"), row);
+
+        // An arrow key leaves the buttons, so Tab starts again from the top bar.
+        press(cx, "up");
+        tab_to(cx, "Album: ");
+
+        // Scrolling away with the wheel is not undone by the next redraw.
+        wheel(cx, "scroll-sidebar", -20.0);
+        assert!(!is_visible(cx, "focused-button", "scroll-sidebar"));
+        let scrolled = bounds(cx, "focused-button");
+        view.update(cx, |_, cx| cx.notify());
+        cx.run_until_parked();
+        assert_eq!(bounds(cx, "focused-button"), scrolled);
+
+        // Visiting the top bar moves neither pane.
+        wheel(cx, "scroll-sidebar", 100.0);
+        wheel(cx, "scroll-sidebar", -1.0);
+        wheel(cx, "scroll-tracks", -20.0);
+        let scrolled = bounds(cx, "focused-button");
+        assert!(scrolled.top() < album.top());
+        assert!(is_visible(cx, "focused-button", "scroll-sidebar"));
+        let row = bounds(cx, "active-row");
+        press(cx, "shift-tab");
+        assert_eq!(focused(cx), "Rip (Secure)");
+        assert_eq!(bounds(cx, "active-row"), row);
+        press(cx, "tab");
+        assert_eq!(bounds(cx, "focused-button"), scrolled);
+    }
+}
