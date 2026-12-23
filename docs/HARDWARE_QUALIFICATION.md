@@ -57,7 +57,8 @@ An automated test reads that tree on each screen. Remaining accessibility gaps:
 Two behaviours differ from the architecture. Command deadlines are enforced by the
 operating system interface on Linux only. An unresolved track keeps a report but not its
 audio, because votes may not carry over to another session, so a retry reads it again. A
-track that was read but could not be saved does keep its audio (see Troubleshooting).
+track that was read but not saved does keep its audio, even if the application is killed
+while saving it (see Troubleshooting).
 
 ## Implementation Hardening Qualification — 19 December 2026
 

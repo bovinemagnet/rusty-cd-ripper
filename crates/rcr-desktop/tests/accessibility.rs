@@ -41,7 +41,7 @@ fn every_screen_exposes_named_controls_track_results_and_status(cx: &mut gpui::T
         ),
         (
             AppScreen::History,
-            vec!["Clear History (Keep Audio)", "Resume session"],
+            vec!["Clear History (Keep Archived Files)", "Resume session"],
         ),
     ] {
         view.update(cx, |v, cx| {

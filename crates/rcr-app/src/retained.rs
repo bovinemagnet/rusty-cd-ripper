@@ -1,8 +1,9 @@
 //! Failed tracks kept for a retry, within a quota (ADR-08 §5).
 //!
-//! Audio is kept only once every sector is accepted, when saving its files then fails. An
-//! unresolved track keeps a report without audio: its votes may not be used by another
-//! session (ADR-04 §5), so a retry has to read it from the start.
+//! Audio is kept once every sector is accepted, until its files are saved, so it survives both
+//! a failure to save them and the end of the process. An unresolved track keeps a report
+//! without audio: its votes may not be used by another session (ADR-04 §5), so a retry has to
+//! read it from the start.
 use crate::journal::TrackRunRecord;
 use chrono::Utc;
 use rcr_core::{BYTES_PER_FRAME, ProblemRange, StreamingSha256, TrackNumber};
@@ -14,7 +15,7 @@ use std::sync::Arc;
 const AUDIO: &str = "accepted.pcm";
 const WARNINGS: &str = "accepted.json";
 const REPORT: &str = "failed.json";
-const PARTIAL: &str = "partial";
+const PARTIAL: &str = "accepted.partial";
 
 /// The failed tracks of one job.
 pub(crate) struct RetainedTracks {
@@ -108,13 +109,16 @@ impl RetainedTracks {
         })
     }
 
-    /// Keeps `spool` if the returned guard is dropped before [`KeepUnlessSaved::saved`].
+    /// Keeps `spool` at once, in case the process is killed, until [`KeepUnlessSaved::saved`].
+    /// The caller goes on using `spool` itself, so losing the kept audio does no harm.
     pub(crate) fn keep_unless_saved<'a>(
         &'a self,
         track: TrackNumber,
         spool: &Path,
         warnings: &[String],
     ) -> KeepUnlessSaved<'a> {
+        // Saving can still succeed without it.
+        let _ = self.keep(track, spool, warnings, false);
         KeepUnlessSaved {
             tracks: self,
             track,
@@ -124,30 +128,50 @@ impl RetainedTracks {
     }
 
     pub(crate) fn remove(&self, track: TrackNumber) {
-        for kind in [AUDIO, WARNINGS, REPORT] {
+        for kind in [AUDIO, WARNINGS, REPORT, PARTIAL] {
             if let Some(path) = self.path(track, kind) {
                 let _ = std::fs::remove_file(path);
             }
         }
     }
 
-    fn keep(&self, track: TrackNumber, spool: &Path, warnings: &[String]) -> std::io::Result<()> {
-        let (Some(dir), Some(audio), Some(notes)) = (
+    /// A track that `failed` to save evicts older ones. One still being saved must not, so it
+    /// may exceed the quota, but only if the failed ones do not already.
+    fn keep(
+        &self,
+        track: TrackNumber,
+        spool: &Path,
+        warnings: &[String],
+        failed: bool,
+    ) -> std::io::Result<()> {
+        let (Some(dir), Some(audio), Some(notes), Some(partial)) = (
             &self.dir,
             self.path(track, AUDIO),
             self.path(track, WARNINGS),
+            self.path(track, PARTIAL),
         ) else {
             return Ok(());
         };
         let warnings = serde_json::to_vec(warnings)?;
-        self.remove(track);
         let size = std::fs::metadata(spool)?.len() + warnings.len() as u64;
-        if !make_room(dir, self.quota_bytes, size)? {
+        if size > self.quota_bytes {
             return Ok(());
         }
-        if std::fs::rename(spool, &audio).is_err() {
-            // Another volume. Only a complete copy gets the final name.
-            let partial = audio.with_extension(PARTIAL);
+        std::fs::create_dir_all(dir)?;
+        // A track is only read after removing what was kept, so this is the same audio.
+        let already_kept = audio.exists();
+        let fits = if failed {
+            make_room(dir, self.quota_bytes, if already_kept { 0 } else { size })?
+        } else {
+            total_bytes(&retained_files(dir)?) <= self.quota_bytes
+        };
+        if already_kept || !fits {
+            return Ok(());
+        }
+        // The audio comes last, and only a complete copy gets its name.
+        std::fs::write(notes, warnings)?;
+        if std::fs::hard_link(spool, &audio).is_err() {
+            // Another volume, or one without hard links.
             let copied =
                 std::fs::copy(spool, &partial).and_then(|_| std::fs::rename(&partial, &audio));
             if let Err(e) = copied {
@@ -155,7 +179,7 @@ impl RetainedTracks {
                 return Err(e);
             }
         }
-        std::fs::write(notes, warnings)
+        Ok(())
     }
 
     /// Record why a track is unresolved or interrupted. This holds no audio.
@@ -202,7 +226,7 @@ impl Drop for KeepUnlessSaved<'_> {
     fn drop(&mut self) {
         if let Some(spool) = self.spool.take() {
             // The failure being returned matters more than failing to keep the audio.
-            let _ = self.tracks.keep(self.track, &spool, &self.warnings);
+            let _ = self.tracks.keep(self.track, &spool, &self.warnings, true);
         }
     }
 }
@@ -227,6 +251,10 @@ fn retained_files(dir: &Path) -> std::io::Result<Vec<(PathBuf, u64)>> {
     Ok(files.into_iter().map(|(_, p, len)| (p, len)).collect())
 }
 
+fn total_bytes(files: &[(PathBuf, u64)]) -> u64 {
+    files.iter().map(|(_, len)| len).sum()
+}
+
 /// Remove the oldest retained files until `incoming` more bytes fit. False if they never can.
 fn make_room(dir: &Path, quota_bytes: u64, incoming: u64) -> std::io::Result<bool> {
     if incoming > quota_bytes {
@@ -234,7 +262,7 @@ fn make_room(dir: &Path, quota_bytes: u64, incoming: u64) -> std::io::Result<boo
     }
     std::fs::create_dir_all(dir)?;
     let files = retained_files(dir)?;
-    let mut total: u64 = files.iter().map(|(_, len)| len).sum();
+    let mut total = total_bytes(&files);
     for (path, len) in files {
         if total + incoming <= quota_bytes {
             break;
