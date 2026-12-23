@@ -4,7 +4,7 @@ use rcr_core::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 pub const JOURNAL_SCHEMA_VERSION: i32 = 3;
@@ -660,6 +660,16 @@ impl Journal {
     /// Clear session history in SQLite without deleting any user audio files (ADR-08 §5, PRD §7).
     pub fn clear_history(&self) -> Result<(), JournalError> {
         self.conn.execute("DELETE FROM jobs", [])?;
+        // Kept tracks can only be used by resuming their job, so they go with it.
+        if let Some(dir) = self.failed_tracks_dir() {
+            crate::retained::clear(&dir)?;
+        }
         Ok(())
+    }
+
+    /// Where failed tracks are kept by default: beside the journal, or nowhere if it is in memory.
+    pub fn failed_tracks_dir(&self) -> Option<PathBuf> {
+        let path = self.conn.path().filter(|p| !p.is_empty())?;
+        Some(Path::new(path).with_extension("failed-tracks"))
     }
 }

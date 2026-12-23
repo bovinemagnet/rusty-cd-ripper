@@ -4,6 +4,7 @@ pub mod export;
 pub mod journal;
 pub mod publish;
 pub mod queue;
+mod retained;
 pub mod service;
 
 pub use export::{
