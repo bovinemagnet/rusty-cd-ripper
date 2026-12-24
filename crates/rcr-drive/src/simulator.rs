@@ -97,6 +97,16 @@ pub struct FixtureConfig {
     pub faults: Vec<ScriptedFault>,
     #[serde(default)]
     pub custom_toc: Option<RawToc>,
+    /// Reported time of a read that reaches the disc. Cached reads always report 1 ms.
+    #[serde(default = "default_disc_read_ms")]
+    pub disc_read_ms: u64,
+    /// Frames by which every other seek misplaces the audio (0 = accurate stream).
+    #[serde(default)]
+    pub seek_jitter_frames: i32,
+}
+
+fn default_disc_read_ms() -> u64 {
+    1
 }
 
 fn default_true() -> bool {
@@ -117,6 +127,8 @@ impl Default for FixtureConfig {
             guards: GuardConfig::default(),
             faults: Vec::new(),
             custom_toc: None,
+            disc_read_ms: default_disc_read_ms(),
+            seek_jitter_frames: 0,
         }
     }
 }
@@ -143,6 +155,11 @@ pub struct SimulatedDrive {
     physical_read_counts: BTreeMap<Lba, u32>,
     /// Tracks total read commands issued.
     total_commands: u64,
+    disc_read_ms: u64,
+    seek_jitter_frames: i32,
+    /// Sector after the last one read from the disc; reading any other one is a seek.
+    head_lba: Lba,
+    seeks: u64,
 }
 
 impl SimulatedDrive {
@@ -228,6 +245,7 @@ impl SimulatedDrive {
             engine_version: env!("CARGO_PKG_VERSION").into(),
         };
 
+        let layout_start = layout.audio_start_lba;
         Self {
             drive_id: drive_id.into(),
             profile,
@@ -245,6 +263,10 @@ impl SimulatedDrive {
             disconnected: false,
             physical_read_counts: BTreeMap::new(),
             total_commands: 0,
+            disc_read_ms: cfg.disc_read_ms,
+            seek_jitter_frames: cfg.seek_jitter_frames,
+            head_lba: layout_start,
+            seeks: 0,
         }
     }
 
@@ -278,7 +300,8 @@ impl SimulatedDrive {
     }
 
     fn synthesize_sector(&self, raw_lba: Lba) -> Vec<u8> {
-        let raw_start_frame = (raw_lba.0 as i64) * (FRAMES_PER_SECTOR as i64);
+        let jitter = (self.seeks % 2) as i64 * self.seek_jitter_frames as i64;
+        let raw_start_frame = (raw_lba.0 as i64) * (FRAMES_PER_SECTOR as i64) + jitter;
         let mut buf = Vec::with_capacity(BYTES_PER_SECTOR);
         for offset in 0..(FRAMES_PER_SECTOR as i64) {
             // PRD §5: raw[j] = reference[j - k] so correcting by k (output[i] = raw[i + k]) recovers reference[i]!
@@ -369,6 +392,7 @@ impl Drive for SimulatedDrive {
         let mut hidden_retries = false;
         let mut cache_hit_any = false;
         let mut truncate_total_by: usize = 0;
+        let mut elapsed_ms = 1;
 
         for idx in 0..req.sector_count {
             let lba = Lba(req.start_lba.0 + idx as i32);
@@ -396,6 +420,11 @@ impl Drive for SimulatedDrive {
             }
 
             // Physical media read
+            if lba != self.head_lba {
+                self.seeks += 1;
+            }
+            self.head_lba = Lba(lba.0 + 1);
+            elapsed_ms = self.disc_read_ms;
             let attempt = {
                 let entry = self.physical_read_counts.entry(lba).or_insert(0);
                 *entry += 1;
@@ -544,7 +573,7 @@ impl Drive for SimulatedDrive {
                 hidden_retries_possible: hidden_retries,
                 served_from_cache_suspected: cache_hit_any,
             },
-            elapsed_ms: 1,
+            elapsed_ms,
         })
     }
 

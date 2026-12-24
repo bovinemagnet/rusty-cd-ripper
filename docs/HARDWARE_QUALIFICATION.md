@@ -24,7 +24,7 @@ Per the PRD (§7 Stop Conditions and §2 Release Boundaries), **compilation alon
 
 | Platform | Interface | Drive Model & Firmware | Status | Notes |
 |---|---|---|---|---|
-| macOS 27.2.0 (`arm64`, Apple Silicon) | External USB via **Ugreen Storage Device (`174c:1153`)** (`/dev/rdisk10`, `DKIOCCDREAD` / `DKIOCCDREADTOC`) | **ASUS BW-16D1HT** (FW `1.01`) | **Partially tested (Burst / Secure downgrade / TOC / Probe / CD-Text / Readback verified; Secure qualification pending offset & cache calibration)** | Non-root user (`cr--r----- paul operator`). Discovered via `rcr drives` with USB bridge identity captured (no serial numbers; empty-tray drives also enumerated via `drutil list`). `rcr probe` confirmed `tocReadable=true`, `rawAudioReadable=true`, `repeatReadStable=true`, and `qualifiedForSecure=false`. Inspected 10-track pressed audio CD (*Cosmic Thing*, MusicBrainz Disc ID `Uil9P0azj8TVzCY.42r8CnCy0sA-`, AccurateRip ID `010-0011f5da-0090732e-770b160a`, CTDB TOC ID `2t8PTD5nlRsOE86cOrLcVipaABk-`, lead-out LBA `212857`) in `< 1s` via `rcr inspect --drive macos:disk10 --read-cdtext --json`, matching `cd-paranoia -Q` sector-for-sector; `rcr lookup --drive macos:disk10` resolved all 4 real MusicBrainz pressings of *The B-52's — Cosmic Thing* (US 1997, CA 1989, US 1989-06-06, FR 1989) with explicit disambiguation (FR-10). Track 1 (`17512` sectors / `41,188,224` bytes) ripped to FLAC via `rcr` in both Burst and Secure modes: **bit-for-bit identical PCM SHA-256** (`6277c47673b37046c85f39c13d5efae45bf4a989d6ba95c202198a6b7a283ba5`) vs. `cd-paranoia -w 1` (libcdio 2.4.0) and reference `flac -t`, passing `rcr verify --offline`. Secure mode on the unqualified drive strictly enforced ADR-03/PRD §7 stop conditions: exited with code `3`, recorded `result = "repeated_unconfirmed"`, `minIndependentReads = 0`, `completeLosslessArchive = false`, and emitted explicit warnings for unknown `accurate_stream`, `cache_policy`, and `offset correction`. Per ADR-03 stop conditions, `qualifiedForSecure` remains `false` until drive offset, accurate stream, and cache eviction are formally calibrated. No commercial audio retained in repository or `/tmp`. |
+| macOS 27.2.0 (`arm64`, Apple Silicon) | External USB via **Ugreen Storage Device (`174c:1153`)** (`/dev/rdisk10`, `DKIOCCDREAD` / `DKIOCCDREADTOC`) | **ASUS BW-16D1HT** (FW `1.01`) | **Partially tested (Burst / Secure downgrade / TOC / Probe / CD-Text / Readback / Cache clearing / Alignment verified; Secure qualification pending offset calibration)** | Non-root user (`cr--r----- paul operator`). Discovered via `rcr drives` with USB bridge identity captured (no serial numbers; empty-tray drives also enumerated via `drutil list`). `rcr probe` confirmed `tocReadable=true`, `rawAudioReadable=true`, `repeatReadStable=true`, and `qualifiedForSecure=false`. Inspected 10-track pressed audio CD (*Cosmic Thing*, MusicBrainz Disc ID `Uil9P0azj8TVzCY.42r8CnCy0sA-`, AccurateRip ID `010-0011f5da-0090732e-770b160a`, CTDB TOC ID `2t8PTD5nlRsOE86cOrLcVipaABk-`, lead-out LBA `212857`) in `< 1s` via `rcr inspect --drive macos:disk10 --read-cdtext --json`, matching `cd-paranoia -Q` sector-for-sector; `rcr lookup --drive macos:disk10` resolved all 4 real MusicBrainz pressings of *The B-52's — Cosmic Thing* (US 1997, CA 1989, US 1989-06-06, FR 1989) with explicit disambiguation (FR-10). Track 1 (`17512` sectors / `41,188,224` bytes) ripped to FLAC via `rcr` in both Burst and Secure modes: **bit-for-bit identical PCM SHA-256** (`6277c47673b37046c85f39c13d5efae45bf4a989d6ba95c202198a6b7a283ba5`) vs. `cd-paranoia -w 1` (libcdio 2.4.0) and reference `flac -t`, passing `rcr verify --offline`. Secure mode on the unqualified drive strictly enforced ADR-03/PRD §7 stop conditions: exited with code `3`, recorded `result = "repeated_unconfirmed"`, `minIndependentReads = 0`, `completeLosslessArchive = false`, and emitted explicit warnings for unknown `accurate_stream`, `cache_policy`, and `offset correction`. Per ADR-03 stop conditions, `qualifiedForSecure` remains `false` until the drive offset is calibrated against an independent reference. Accurate stream and cache eviction were measured on 24 December 2026 (see below). No commercial audio retained in repository or `/tmp`. |
 | Linux (incl. Garuda) | SATA / USB (`SG_IO` MMC `READ CD`) | *Pending physical drive 1 (internal)* | **Untested on hardware** | MMC CDB builders (READ CD, READ TOC, Full TOC 0x02, CD-Text 0x05), sense decoder, and sysfs USB bridge parser unit-tested cross-platform; requires physical drive testing & permission audit. |
 | Linux (incl. Garuda) | USB bridge (`SG_IO`) | *Pending physical drive 2 (USB)* | **Untested on hardware** | Sysfs USB bridge ID detection implemented & unit-tested; requires live unplug test and calibration. |
 | Windows | SATA / USB (`IOCTL_CDROM_RAW_READ`) | *Pending Windows runner + drive* | **Untested on hardware** | `STORAGE_DEVICE_DESCRIPTOR`, `CDROM_TOC`, Full TOC (`IOCTL_CDROM_READ_TOC_EX`), and `RAW_READ_INFO` parsers unit-tested cross-platform; requires Windows CI runner + physical hardware protocol. |
@@ -35,6 +35,28 @@ Per the PRD (§7 Stop Conditions and §2 Release Boundaries), **compilation alon
 - Missing leading/trailing samples due to drive offset without guard overread **never** receive silent zero-padding (`check_track_edges` blocks the track as `Unresolved`).
 - Corrupted, swapped-channel, truncated, or wrong-sample-rate files **never** pass lossless validation (`verify_lossless_against_source`).
 - Physical system drives discovered without calibration start **unqualified** and visibly downgrade confidence.
+
+## Drive Test for Secure Mode — 24 December 2026
+
+`rcr probe --qualify` and **Test Drive for Secure Mode** on the Setup screen measure cache
+clearing and audio alignment and save the result in the drive's profile. Before this, only
+the simulator could pass either check, so no physical drive could qualify.
+
+The ASUS BW-16D1HT (firmware 1.01, Ugreen USB bridge) gave the same result in two runs, of
+27 and 22 seconds, with the 10-track disc described above:
+
+| Check | Result |
+|---|---|
+| Immediate reread | Typically 0 ms (1 sector) and 1 ms (26 sectors), so the drive caches audio |
+| First read of other audio | At least 15 ms (1 sector) and 28 ms (26 sectors) |
+| Reread after 64 + 32 other sectors | At least 17 ms (1 sector) and 30 ms (26 sectors), as slow as unread audio: cache eviction validated |
+| Random reads from the disc compared with a sequential read | 100 matched and none differed: accurate stream tested |
+| Offset | Not measured. No independent reference was available, so the drive stays **unqualified** |
+
+Limits of this evidence: one drive, one disc and the drive's default speed. The test never
+records a drive as having no cache, because a missing cache and a hidden one look the same.
+No Secure rip has yet used this eviction on a physical drive. The test has not been run on a
+physical drive on Linux or Windows.
 
 ## Interruption and Accessibility — 23 December 2026
 
